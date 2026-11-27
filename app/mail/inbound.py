@@ -222,6 +222,23 @@ def _ingest_raw(raw: bytes) -> dict | None:
 _poll_lock = threading.Lock()
 
 
+def _is_ours(client, number: bytes) -> bool:
+    """Письмо относится к обращениям бота: метка «#N]» в теме или ответ на письмо бота."""
+    _, fetched = client.fetch(number, "(BODY.PEEK[HEADER.FIELDS (SUBJECT IN-REPLY-TO REFERENCES)])")
+    raw = next((part[1] for part in fetched if isinstance(part, tuple)), b"")
+    headers = email.message_from_bytes(raw, policy=policy.default)
+    subject = str(headers.get("Subject", "") or "")
+    if RE_SUBJECT_TAG.search(subject) and "регламент" in subject.lower():
+        return True
+    linked = f"{headers.get('In-Reply-To', '')} {headers.get('References', '')}"
+    ids = re.findall(r"<[^>]+>", linked)
+    if not ids:
+        return False
+    marks = ",".join("?" * len(ids))
+    return bool(db.row(f"SELECT 1 AS x FROM tickets WHERE message_id IN ({marks})", ids)
+                or db.row(f"SELECT 1 AS x FROM emails WHERE direction = 'out' AND message_id IN ({marks})", ids))
+
+
 def poll_once() -> int:
     """Забирает непрочитанные письма из ящика бота и обрабатывает их. Возвращает число обработанных."""
     if not settings.imap_configured:
@@ -235,7 +252,11 @@ def poll_once() -> int:
             _, found = client.search(None, "UNSEEN")
             for number in (found[0] or b"").split():
                 try:
-                    _, fetched = client.fetch(number, "(RFC822)")
+                    # Сначала только заголовки и без отметки «прочитано»: ящик может быть общим или личным,
+                    # и чужие письма бот не должен ни читать, ни помечать
+                    if not _is_ours(client, number):
+                        continue
+                    _, fetched = client.fetch(number, "(BODY.PEEK[])")
                     raw = next(part[1] for part in fetched if isinstance(part, tuple))
                     try:
                         _ingest_raw(raw)

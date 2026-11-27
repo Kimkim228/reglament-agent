@@ -435,7 +435,13 @@ def test_poll_once_reads_mailbox(env, monkeypatch):
     thanks["References"] = f"{sent['message_id']} <answer-1@mail.corp.test>"
     thanks.set_content("<html><body><p>Спасибо,&nbsp;коллеги!</p><p>Иван</p></body></html>", subtype="html")
 
-    mailbox = {b"1": bytes(answer), b"2": bytes(thanks)}
+    personal = EmailMessage()  # личное письмо в том же ящике: бот не должен ни читать, ни помечать его
+    personal["From"] = "friend@example.test"
+    personal["Subject"] = "Встреча в субботу"
+    personal["Message-ID"] = "<personal-1@example.test>"
+    personal.set_content("Привет! Увидимся в субботу?")
+
+    mailbox = {b"1": bytes(answer), b"2": bytes(thanks), b"3": bytes(personal)}
 
     class FakeIMAP:
         last = None
@@ -452,9 +458,11 @@ def test_poll_once_reads_mailbox(env, monkeypatch):
 
         def search(self, charset, criterion):
             assert criterion == "UNSEEN"
-            return "OK", [b"1 2"]
+            return "OK", [b"1 2 3"]
 
         def fetch(self, number, parts):
+            assert "PEEK" in parts  # бот никогда не читает письмо так, чтобы оно стало прочитанным
+            self.fetched = getattr(self, "fetched", []) + [(number, "HEADER" in parts)]
             return "OK", [(number + b" (RFC822 {1}", mailbox[number]), b")"]
 
         def store(self, number, command, flags):
@@ -471,6 +479,7 @@ def test_poll_once_reads_mailbox(env, monkeypatch):
     assert inbound.poll_once() == 2
     assert FakeIMAP.last.closed
     assert FakeIMAP.last.seen == [(b"1", "+FLAGS", "\\Seen"), (b"2", "+FLAGS", "\\Seen")]
+    assert (b"3", False) not in FakeIMAP.last.fetched  # у личного письма прочитаны только заголовки
 
     emails = db.rows("SELECT * FROM emails WHERE direction = 'in' ORDER BY id")
     assert [e["outcome"] for e in emails] == ["learned", "ignored"]
