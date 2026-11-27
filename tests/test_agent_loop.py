@@ -284,3 +284,42 @@ def test_model_cannot_invent_division_or_dont_know(indexed, monkeypatch):
         })
         result = run("в какой срок назначают РП?")
         assert result["kind"] == "clarify", guess
+
+
+def test_repeated_search_requests_do_not_end_in_escalation(indexed, monkeypatch):
+    """Модель трижды просит поиск — агент не сдаётся, а просит ответить по найденному."""
+    replies = [{"action": "search", "queries": ["срок заявки"]}, {"action": "search", "queries": ["заявка на пресейл"]},
+               {"action": "search", "queries": ["ещё раз"]},
+               answer_citing("Заявку заводят минимум за 3 рабочих дня.",
+                             "не менее чем за 3 рабочих дня до подачи предложения Заказчику")]
+    fake = FakeLLM(monkeypatch, {"планирование": [plan("Срок инициации заявки на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+                                 "ответ": replies, "проверка": [OK]})
+    result = run("срок заявки в ДБРЦТ?")
+    assert result["kind"] == "answer"
+    assert "Повторный поиск больше недоступен" in [c for c in fake.calls if c[0] == "ответ"][-1][2]
+
+
+def test_unverified_caveat_is_replaced_and_cleaned(indexed, monkeypatch):
+    def with_caveat(user_prompt):
+        out = answer_citing("Заявку заводят минимум за 3 рабочих дня.",
+                            "не менее чем за 3 рабочих дня до подачи предложения Заказчику")(user_prompt)
+        out["caveat"] = "Подробности в регламенте о вознаграждениях (F2)."
+        return out
+
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Срок инициации заявки на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [with_caveat],
+        "проверка": [{"results": [{"n": 1, "ok": True}, {"n": "оговорка", "ok": False, "problem": "документа нет"}]}],
+    })
+    result = run("срок заявки в ДБРЦТ?")
+    assert result["kind"] == "answer" and result["caveat"] == loop.SAFE_CAVEAT
+
+
+def test_glossary_term_from_question_is_offered_as_source(indexed, monkeypatch):
+    def cite_glossary(user_prompt):
+        return answer_citing("АМ — это аккаунт-менеджер.", "АМ — Аккаунт-менеджер")(user_prompt)
+
+    FakeLLM(monkeypatch, {"планирование": [plan("Что означает сокращение АМ")], "ответ": [cite_glossary], "проверка": [OK]})
+    result = run("ам это кто, расшифруй")
+    assert result["kind"] == "answer"
+    assert result["statements"][0]["sources"][0]["label"] == "Глоссарий сокращений"

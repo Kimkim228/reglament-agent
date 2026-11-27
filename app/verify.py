@@ -13,6 +13,13 @@ import re
 from dataclasses import dataclass, field
 
 RE_ALNUM = re.compile(r"[^a-zа-я0-9]+")
+# Признаки, по которым утверждение заведомо не подтверждено цитатой (модель обойти их не может)
+RE_LAW = re.compile(r"закон|законодат|кодекс|\bФЗ\b|\bГК\b|\bТК\b|ГОСТ|\bISO\b|постановлени", re.I)
+RE_MUST = re.compile(r"обязател|обязан", re.I)
+RE_MUST_IN_QUOTE = re.compile(r"обязател|обязан|должен|должн|необходим|запрещ|только|не может|нельзя|не допуска", re.I)
+RE_ABSENT = re.compile(r"не указан|не описан|не предусмотрен|не установлен|не содерж|не определ|не оговорен|"
+                       r"нет информац|нет сведени|отсутству|не регламентир", re.I)
+RE_FRAGMENT_ID = re.compile(r"\bF\d+\b|фрагмент", re.I)
 RE_ELLIPSIS = re.compile(r"\s*(?:\.{3,}|…|\[\.\.\.\]|\[…\])\s*")
 MIN_QUOTE_CHARS = 12
 
@@ -109,6 +116,11 @@ def check_statements(raw_statements: list, registry: dict, specific_divisions: s
         if not sources:
             problems.append(f"Утверждение {number} не подтверждено ни одной проверенной цитатой.")
             continue
+        quotes = " ".join(s.quote for s in sources)
+        rule = _unsupported(text, quotes)
+        if rule:
+            problems.append(f"Утверждение {number}: {rule}")
+            continue
         cited = {s.division for s in sources if s.division in specific_divisions}
         if len(cited) > 1:
             problems.append(
@@ -118,6 +130,20 @@ def check_statements(raw_statements: list, registry: dict, specific_divisions: s
             continue
         statements.append(Statement(text=text, sources=sources, division=next(iter(cited), "")))
     return Check(statements, problems)
+
+
+def _unsupported(text: str, quotes: str) -> str:
+    """Детерминированные признаки неподтверждённого утверждения. Пустая строка — замечаний нет."""
+    if RE_FRAGMENT_ID.search(text):
+        return "в тексте утверждения есть служебные метки (F1, «фрагмент») — пиши только суть."
+    if RE_LAW.search(text) and not RE_LAW.search(quotes):
+        return ("норма названа законом или внешним требованием, а в цитате об этом ничего нет. "
+                "Норму регламента законом не называй; о требованиях закона в регламентах не сказано — это в caveat.")
+    if RE_MUST.search(text) and not RE_MUST_IN_QUOTE.search(quotes):
+        return "сказано «обязательно/обязан», а в цитате обязательности нет (это пример или возможность)."
+    if RE_ABSENT.search(text) and not RE_ABSENT.search(quotes):
+        return "утверждение говорит об отсутствии сведений в регламенте — это пиши только в caveat, а не в утверждении."
+    return ""
 
 
 def cited_divisions(statements: list[Statement]) -> list[str]:

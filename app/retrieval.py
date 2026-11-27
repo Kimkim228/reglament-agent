@@ -58,6 +58,8 @@ class Item:
 
     @property
     def label(self) -> str:
+        if self.kind == "glossary":
+            return "Глоссарий сокращений"
         if self.kind == "faq":
             return f"Разъяснение службы качества №{self.key.split(':')[1]}"
         return f"«{self.doc_title}», п. {self.clause_no}"

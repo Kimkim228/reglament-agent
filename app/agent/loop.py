@@ -152,12 +152,15 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
     yield _step("Ищу в регламентах…")
     fragments = tools.Fragments()
     fragments.add(_search(queries, state))
+    fragments.add(tools.glossary_items(f"{message} {question}"))
     trace.append({"step": "поиск", "detail": f"запросов: {len(queries)}, фрагментов: {len(fragments)}"
                                               + (f", фильтр: {state.divisions[0]}" if len(state.divisions) == 1 else "")})
 
     # ---- Шаг 3. Ответ с проверками; модель может запросить ещё поиск или чтение соседних пунктов
     feedback = ""
-    searched_again = read_more = regenerated = dropped = False
+    read_more = regenerated = dropped = False
+    searches = 0
+    nudged = False
 
     def widen() -> bool:
         """Подразделение взято из прошлого вопроса и ответа по нему нет — ищем заново по всем подразделениям."""
@@ -181,13 +184,21 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
             "ответ",
             prompts.ANSWER_SYSTEM.format(division_rule=_division_rule(state, fragments, rules),
                                          clarify_rule=_clarify_rule(state)),
-            prompts.ANSWER_USER.format(question=full_question, fragments=fragments.render(), feedback=feedback),
+            prompts.ANSWER_USER.format(question=full_question, fragments=fragments.render(), feedback=feedback,
+                                       glossary=tools.glossary_block(list(fragments.by_alias.values()))),
             request_id=request_id, max_tokens=1200,
         )
         action = str(out.get("action") or "").lower()
 
-        if action == "search" and not searched_again:
-            searched_again = True
+        if action == "search" and searches >= 2:
+            # Поиск исчерпан: даём модели ответить по найденному вместо того, чтобы сдаться
+            feedback = ("\nПовторный поиск больше недоступен. Ответь по имеющимся фрагментам, задай уточняющий вопрос "
+                        "или верни \"escalate\".")
+            trace.append({"step": "повторный поиск", "detail": "лимит поиска исчерпан — ответ по найденному"})
+            continue
+
+        if action == "search":
+            searches += 1
             more = _unique([str(q) for q in (out.get("queries") or []) if q])[:3]
             added = fragments.add(_search(more, state)) if more else []
             trace.append({"step": "повторный поиск", "detail": f"{'; '.join(more)} → новых фрагментов: {len(added)}"})
@@ -250,7 +261,10 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
 
             if settings.verify_with_llm:
                 yield _step("Проверяю ответ по цитатам…")
-                failed = _verify_meaning(full_question, statements, request_id, trace)
+                caveat_text = _clean_caveat(out.get("caveat"))
+                failed, caveat_ok = _verify_meaning(full_question, statements, caveat_text, fragments, request_id, trace)
+                if not caveat_ok:
+                    out["caveat"] = SAFE_CAVEAT
                 if failed and not regenerated:
                     regenerated = True
                     feedback = prompts.FEEDBACK_BLOCK.format(problems="\n".join(f"- {p}" for p in failed.values()))
@@ -262,7 +276,7 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
                         return _escalate(conversation_id, state, question,
                                          "Ответ не прошёл проверку на соответствие регламентам.", email, trace)
 
-            return _answer(statements, out, state, dropped)
+            return _answer(statements, out, state, dropped, fragments)
 
         if action == "escalate":
             if widen():
@@ -272,7 +286,11 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
                              email, trace)
 
         trace.append({"step": "ответ", "detail": f"неожиданное действие модели: {action or '—'}"})
-        break
+        if nudged:
+            break
+        nudged = True
+        feedback = ("\nВерни одно из действий: \"answer\", \"clarify\", \"search\", \"read\" или \"escalate\" — "
+                    "строго в формате JSON из инструкции.")
 
     return _escalate(conversation_id, state, question, "Не удалось получить подтверждённый ответ за отведённое число шагов.",
                      email, trace)
@@ -296,31 +314,54 @@ def _search(queries: list[str], state: State) -> list:
     return tools.search(queries, None, k)
 
 
-def _verify_meaning(question: str, statements: list[Statement], request_id: str, trace: list[dict]) -> dict[int, str]:
-    """Проверка смысла моделью. Возвращает {номер утверждения: замечание} для непрошедших."""
+SAFE_CAVEAT = ("Часть вопроса в регламентах не описана. Если нужен ответ и на неё, нажмите «Спросить службу качества».")
+
+
+def _clean_caveat(value) -> str:
+    """Оговорка без служебных слов: метки фрагментов и слово «фрагмент» сотруднику ничего не говорят."""
+    text = "" if value in (None, "null", "None") else str(value).strip()
+    text = re.sub(r"\s*\(?\b[FfФ]\d+\b\)?", "", text)
+    text = re.sub(r"(предоставленных|найденных|приведённых|приведенных|имеющихся|показанных)\s+фрагмент\w*",
+                  "регламентах", text, flags=re.I)
+    text = re.sub(r"фрагмент\w*", "регламентах", text, flags=re.I)
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def _verify_meaning(question: str, statements: list[Statement], caveat: str, fragments, request_id: str,
+                    trace: list[dict]) -> tuple[dict[int, str], bool]:
+    """Проверка смысла моделью: {номер утверждения: замечание} для непрошедших и признак, что оговорка допустима."""
     blocks = []
     for number, statement in enumerate(statements, start=1):
         quotes = "\n".join(f"  — [{s.label}; подразделение: {s.division or 'общее'}] «{s.quote}»"
                            for s in statement.sources)
         blocks.append(f"Утверждение {number}: {statement.text}\nЦитаты:\n{quotes}")
+    if caveat:
+        blocks.append(f"Оговорка: {caveat}")
     try:
         out = llm.chat_json("проверка", prompts.VERIFY_SYSTEM,
-                            prompts.VERIFY_USER.format(question=question, statements="\n\n".join(blocks)),
-                            request_id=request_id, max_tokens=400)
+                            prompts.VERIFY_USER.format(question=question, statements="\n\n".join(blocks),
+                                                       glossary=tools.glossary_block(
+                                                           [*list(fragments.by_alias.values())])),
+                            request_id=request_id, max_tokens=500)
     except LLMError as error:
         log.warning("Проверка смысла не выполнена: %s", error)
         trace.append({"step": "проверка смысла", "detail": "не выполнена: модель недоступна; цитаты проверены кодом"})
-        return {}
+        return {}, not caveat
     results = out.get("results")
     if not isinstance(results, list) or not results:
         trace.append({"step": "проверка смысла", "detail": "не выполнена: модель вернула пустой результат; цитаты проверены кодом"})
-        return {}
+        return {}, not caveat
     failed: dict[int, str] = {}
+    caveat_ok = True
     for entry in results:
         if not isinstance(entry, dict):
             continue
         ok = entry.get("ok")
         if ok is True or str(ok).strip().lower() in ("true", "да", "1", "yes"):
+            continue
+        if "оговор" in str(entry.get("n", "")).lower():
+            caveat_ok = False
+            trace.append({"step": "проверка оговорки", "detail": f"заменена: {entry.get('problem') or 'неподтверждённые сведения'}"})
             continue
         try:
             number = int(entry.get("n"))
@@ -331,7 +372,7 @@ def _verify_meaning(question: str, statements: list[Statement], request_id: str,
                               f"{entry.get('problem') or 'есть неподтверждённые факты'}")
     trace.append({"step": "проверка смысла",
                   "detail": "все утверждения следуют из цитат" if not failed else f"не прошли: {len(failed)}"})
-    return failed
+    return failed, caveat_ok
 
 
 def _clarify(state: State, text: str, options: list[str]) -> dict:
@@ -345,12 +386,18 @@ DROPPED_NOTE = ("Часть ответа не удалось подтверди�
                 "неполным. При необходимости спросите службу качества.")
 
 
-def _answer(statements: list[Statement], out: dict, state: State, dropped: bool = False) -> dict:
-    caveat = out.get("caveat")
-    caveat = "" if caveat in (None, "null", "None") else str(caveat).strip()
+def _answer(statements: list[Statement], out: dict, state: State, dropped: bool = False,
+            fragments=None) -> dict:
+    caveat = _clean_caveat(out.get("caveat"))
     if dropped:
         caveat = f"{caveat} {DROPPED_NOTE}".strip()
     see_also = [str(s).strip() for s in (out.get("see_also") or []) if str(s).strip()][:4]
+    if fragments is not None:  # «См. также» — только документы, которые действительно названы в пунктах
+        source_lemmas = set(lemmas(" ".join(i.text for i in fragments.by_alias.values())))
+        def named_in_sources(title: str) -> bool:
+            words = [w for w in lemmas(title) if len(w) >= 5]
+            return bool(words) and sum(w in source_lemmas for w in words) / len(words) >= 0.7
+        see_also = [s for s in see_also if named_in_sources(s)]
     state.awaiting_clarification = False
 
     lines = []

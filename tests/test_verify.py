@@ -81,3 +81,43 @@ def test_mixing_divisions_in_one_statement_is_rejected():
                       {"id": "F2", "quote": "инициирован за 2 недели до подачи конкурса"}]}],
         REGISTRY, DIVISIONS)
     assert not check.statements and "смешивает нормы разных подразделений" in check.problems[0]
+
+
+# --- признаки неподтверждённого утверждения, найденные состязательной проверкой
+
+def _one(text, quote, item="F1"):
+    return check_statements([{"text": text, "sources": [{"id": item, "quote": quote}]}], REGISTRY, DIVISIONS)
+
+
+def test_norm_called_law_is_rejected():
+    check = _one("Срок, установленный законом, — не менее 3 рабочих дней.",
+                 "не менее чем за 3 рабочих дня до подачи предложения Заказчику")
+    assert not check.statements and "законом" in check.problems[0]
+
+
+def test_example_turned_into_obligation_is_rejected():
+    registry = {"F1": FakeItem("TD:2.12", "— Требования к субподрядчику (членство в СРО, наличие лицензий, опыт работы);",
+                               "Техническая дирекция")}
+    check = check_statements([{"text": "Членство в СРО обязательно.",
+                               "sources": [{"id": "F1", "quote": "Требования к субподрядчику (членство в СРО, наличие лицензий"}]}],
+                             registry, DIVISIONS)
+    assert not check.statements and "обязательн" in check.problems[0]
+
+
+def test_absence_claim_belongs_to_caveat():
+    check = _one("В регламенте не указаны сроки рассмотрения заявки.",
+                 "не менее чем за 3 рабочих дня до подачи предложения Заказчику")
+    assert not check.statements and "caveat" in check.problems[0]
+
+
+def test_fragment_ids_in_text_are_rejected():
+    check = _one("По F1 заявку заводят за 3 рабочих дня.", "не менее чем за 3 рабочих дня до подачи предложения Заказчику")
+    assert not check.statements
+
+
+def test_obligation_supported_by_quote_passes():
+    registry = {"F1": FakeItem("X:1", "SS обязан собрать данные и выложить их в заявку.", "ДБРЦТ")}
+    check = check_statements([{"text": "SS обязан выложить данные в заявку.",
+                               "sources": [{"id": "F1", "quote": "SS обязан собрать данные и выложить их в заявку"}]}],
+                             registry, DIVISIONS)
+    assert check.ok

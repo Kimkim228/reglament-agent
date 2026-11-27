@@ -7,7 +7,8 @@ from functools import lru_cache
 
 from .. import db
 from ..config import settings
-from ..glossary import load_glossary
+from ..glossary import _has_abbr, load_glossary
+from ..textnorm import lemmas
 from ..ingest import DivisionRules, load_division_rules
 from ..retrieval import Item, get_index
 
@@ -48,6 +49,8 @@ class Fragments:
 
 
 def _render(alias: str, item: Item) -> str:
+    if item.kind == "glossary":
+        return f"[{alias}] Глоссарий сокращений (утверждён заказчиком)\n{item.text}"
     if item.kind == "faq":
         meta = item.meta or {}
         head = f"[{alias}] Разъяснение службы качества от {meta.get('date', '')}"
@@ -63,6 +66,27 @@ def _render(alias: str, item: Item) -> str:
             f"раздел {item.section_no}. {item.section_title} | п. {item.clause_no}")
     lead = f"\n(контекст: {item.parent_lead})" if item.parent_lead else ""
     return f"{head}{lead}\n{item.text}"
+
+
+def glossary_items(text: str) -> list[Item]:
+    """Записи официального глоссария для терминов, названных в вопросе: «что такое ТКП», «кто такой проджект»."""
+    found = []
+    for term in load_glossary().matched(text):
+        if term.abbr == term.full:  # разговорные синонимы без сокращения — не часть глоссария заказчика
+            continue
+        found.append(Item(key=f"GLOSS:{term.abbr}", kind="glossary", division="", doc_code="GLOSS",
+                          doc_title="Глоссарий сокращений", section_no="", section_title="", clause_no="",
+                          parent_lead="", text=f"{term.abbr} — {term.full}"))
+    return found[:4]
+
+
+def glossary_block(items: list[Item]) -> str:
+    """Сокращения, которые встречаются в показанных модели фрагментах, с официальной расшифровкой."""
+    text = "\n".join(i.text for i in items)
+    text_lemmas = lemmas(text)
+    lines = [f"{t.abbr} — {t.full}" for t in load_glossary().terms
+             if t.abbr != t.full and _has_abbr(text, text_lemmas, t)]
+    return "\n".join(lines) if lines else "(сокращений нет)"
 
 
 def search(queries: list[str], division: str | None, k: int | None = None) -> list[Item]:
@@ -95,7 +119,7 @@ def create_ticket(conversation_id: str, question: str, context: str, reason: str
     # Публичный стенд не должен превращаться в рассылку: сверх часового лимита обращение сохраняется без письма
     hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
     recent = (db.row("SELECT COUNT(*) AS n FROM tickets WHERE created_at >= ?", (hour_ago,)) or {"n": 0})["n"]
-    if settings.max_tickets_per_hour and recent > settings.max_tickets_per_hour:
+    if settings.mail_mode == "smtp" and settings.max_tickets_per_hour and recent > settings.max_tickets_per_hour:
         log.warning("Обращение %s сохранено без письма: превышен лимит %d писем в час", ticket_id, settings.max_tickets_per_hour)
         return {"id": ticket_id, "quality_email": settings.quality_email, "cc": user_email,
                 "delivery": "error:превышен лимит писем в час"}
