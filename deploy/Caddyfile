@@ -1,0 +1,11 @@
+# Обратный прокси с автоматическим сертификатом Let's Encrypt.
+# SITE_ADDRESS — домен стенда, например 203-0-113-10.sslip.io (адрес вида <IP через дефисы>.sslip.io
+# указывает на этот IP без покупки домена).
+{$SITE_ADDRESS} {
+	encode gzip
+	header X-Robots-Tag "noindex, nofollow"
+	reverse_proxy app:8000 {
+		# Ответ чата идёт потоком строк — отдаём их сразу, без буферизации
+		flush_interval -1
+	}
+}
