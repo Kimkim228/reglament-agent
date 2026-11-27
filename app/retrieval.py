@@ -109,8 +109,14 @@ class Embedder:
         tokens = 0
         for start in range(0, len(texts), 16):
             batch = [t[:6000] for t in texts[start:start + 16]]
-            response = httpx.post(url, headers=headers, json={"model": self.api_model, "input": batch}, timeout=40)
-            response.raise_for_status()
+            for attempt in range(3):  # сеть может моргнуть: повторяем, прежде чем откатиться на BM25
+                try:
+                    response = httpx.post(url, headers=headers, json={"model": self.api_model, "input": batch}, timeout=20)
+                    response.raise_for_status()
+                    break
+                except httpx.HTTPError:
+                    if attempt == 2:
+                        raise
             payload = response.json()
             data = sorted(payload["data"], key=lambda entry: entry.get("index", 0))
             vectors.extend(entry["embedding"] for entry in data)

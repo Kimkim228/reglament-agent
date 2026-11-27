@@ -15,6 +15,7 @@ from .. import db, llm
 from ..config import settings
 from ..glossary import load_glossary
 from ..llm import LLMError
+from ..textnorm import lemmas
 from ..verify import Statement, check_statements, cited_divisions
 from . import memory, prompts, tools
 from .memory import State
@@ -104,10 +105,15 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
     action = str(plan.get("action") or "search").lower()
     trace.append({"step": "планирование", "detail": f"{action}: {plan.get('reason') or ''}".strip()})
 
-    named = _resolve_divisions(plan.get("divisions"), rules)
-    if not named and was_awaiting:
-        named = _divisions_in_text(message, rules)
-    dont_know = plan.get("user_does_not_know_division") is True or bool(was_awaiting and RE_DONT_KNOW.search(message))
+    # Модель может «угадать» подразделение или решить, что сотрудник его не знает. Оба вывода принимаются
+    # только с подтверждением в словах самого сотрудника — иначе правило «спросить подразделение» обходится.
+    in_text = _divisions_in_text(message, rules)
+    confirmed = {*in_text, *state.divisions}
+    named = [d for d in _resolve_divisions(plan.get("divisions"), rules) if d in confirmed]
+    if not named and (was_awaiting or in_text):
+        named = in_text
+    says_dont_know = bool(RE_DONT_KNOW.search(message))
+    dont_know = says_dont_know and (was_awaiting or plan.get("user_does_not_know_division") is True)
     # Сообщение считается ответом на уточняющий вопрос, если в нём подразделение, «не знаю» или оно совсем короткое
     is_reply = was_awaiting and (bool(named) or dont_know or len(message.split()) <= 3)
     if action in ("greet", "refuse") and not is_reply:
@@ -472,14 +478,14 @@ def _resolve_divisions(raw: Any, rules) -> list[str]:
 
 
 def _divisions_in_text(text: str, rules) -> list[str]:
-    """Запасной разбор ответа на уточняющий вопрос: сотрудник нажал кнопку или написал название подразделения."""
-    normalized = " " + re.sub(r"[^a-zа-я0-9]+", " ", text.lower().replace("ё", "е")).strip() + " "
+    """Подразделения, прямо названные в тексте сотрудника (по леммам: «в техдирекции», «для ДБРЦТ»)."""
+    sequence = lemmas(text)
     found = []
     for division in rules.divisions:
-        variants = {division.name.lower(), division.short.lower(), *division.aliases}
-        for variant in variants:
-            needle = " " + re.sub(r"[^a-zа-я0-9]+", " ", variant.replace("ё", "е")).strip() + " "
-            if len(needle) > 3 and needle in normalized:
+        for variant in {division.name.lower(), division.short.lower(), *division.aliases}:
+            phrase = lemmas(variant)
+            size = len(phrase)
+            if size and any(sequence[i:i + size] == phrase for i in range(len(sequence) - size + 1)):
                 found.append(division.name)
                 break
     return _unique(found)

@@ -186,7 +186,8 @@ def test_model_failure_gives_error_result(indexed, monkeypatch):
 
 @pytest.mark.parametrize("text,expected", [
     ("ДБРЦТ", ["ДБРЦТ"]),
-    ("это для техдирекции", []),
+    ("это для техдирекции", ["Техническая дирекция"]),
+    ("какой порядок согласования договора", []),
     ("Техническая дирекция", ["Техническая дирекция"]),
     ("ИБ и ДБРЦТ", ["ДБРЦТ", "Дирекция ИБ"]),
 ])
@@ -270,3 +271,16 @@ def test_dropped_statement_adds_caveat(indexed, monkeypatch):
     result = run("срок заявки в ДБРЦТ и что будет за просрочку?")
     assert result["kind"] == "answer" and len(result["statements"]) == 1
     assert "не удалось подтвердить" in result["caveat"]
+
+
+def test_model_cannot_invent_division_or_dont_know(indexed, monkeypatch):
+    """Модель на планировании «угадала» подразделение и пометила «не знает» — код этому не верит."""
+    for guess in ({"divisions": ["ДБРЦТ"]}, {"user_does_not_know_division": True}):
+        FakeLLM(monkeypatch, {
+            "планирование": [{**plan("В какой срок назначается руководитель проекта"), **guess}],
+            "ответ": [answer_citing("РП назначают за один рабочий день.",
+                                    "Срок назначения Руководителя проекта – 1 рабочий день")],
+            "проверка": [OK],
+        })
+        result = run("в какой срок назначают РП?")
+        assert result["kind"] == "clarify", guess
