@@ -1,0 +1,23 @@
+services:
+  app:
+    build: .
+    image: reglament-agent:latest
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "${APP_BIND:-127.0.0.1:8000}:8000"
+    volumes:
+      # Регламенты заказчика — отдельный том только для чтения: в образ и репозиторий не попадают
+      - ${REGULATIONS_HOST_DIR:-./data/regulations}:/data/regulations:ro
+      # База диалогов, обращений и разъяснений переживает перезапуск контейнера
+      - reglament_var:/data/var
+      # Кэш модели эмбеддингов
+      - reglament_models:/data/models
+    deploy:
+      resources:
+        limits:
+          memory: ${APP_MEMORY_LIMIT:-1500m}
+
+volumes:
+  reglament_var:
+  reglament_models:
