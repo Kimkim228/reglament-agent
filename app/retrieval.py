@@ -240,7 +240,7 @@ class SearchIndex:
         order = [int(n) for n in np.argsort(-fused) if fused[n] > 0][:CANDIDATES]
         if not order:
             return []
-        picked = order[:k] if division else self._balanced(order, fused, k)
+        picked = self._balanced(order, fused, k, by_doc=bool(division))
         return [Hit(item=items[n], score=float(fused[n])) for n in picked]
 
     @staticmethod
@@ -256,12 +256,15 @@ class SearchIndex:
             return True
         return item.division in ("", division, self.common_division)
 
-    def _balanced(self, order: list[int], fused: np.ndarray, k: int) -> list[int]:
+    def _balanced(self, order: list[int], fused: np.ndarray, k: int, by_doc: bool = False) -> list[int]:
         """Когда подразделение неизвестно, показываем модели лучшие пункты каждого подразделения,
-        чтобы она увидела расхождение норм и задала уточняющий вопрос, а не выбрала одну наугад."""
+        чтобы она увидела расхождение норм и задала уточняющий вопрос, а не выбрала одну наугад.
+        Когда подразделение известно (by_doc), так же балансируем его документы: у Дирекции ИБ их два —
+        пресейл и реализация, и пункты одного не должны вытеснять другой."""
+        group = (lambda n: self.items[n].doc_code) if by_doc else (lambda n: self.items[n].division)
         picked: list[int] = []
-        for division in dict.fromkeys(self.items[n].division for n in order):  # по два лучших пункта каждого подразделения
-            picked += [n for n in order if self.items[n].division == division][:2]
+        for key in dict.fromkeys(group(n) for n in order):  # по два лучших пункта каждой группы
+            picked += [n for n in order if group(n) == key][:2]
         for n in order:  # остальные места — по общему рангу
             if len(picked) >= k:
                 break

@@ -85,7 +85,7 @@ class Settings:
     divisions_path: Path = field(default_factory=lambda: Path(_env("DIVISIONS_PATH", str(ROOT / "data" / "divisions.yaml"))))
 
     # --- Поведение агента
-    max_agent_steps: int = field(default_factory=lambda: _env_int("AGENT_MAX_STEPS", 6))
+    max_agent_steps: int = field(default_factory=lambda: _env_int("AGENT_MAX_STEPS", 7))
     max_clarifications: int = field(default_factory=lambda: _env_int("AGENT_MAX_CLARIFICATIONS", 3))
     search_top_k: int = field(default_factory=lambda: _env_int("SEARCH_TOP_K", 8))
     verify_with_llm: bool = field(default_factory=lambda: _env_bool("VERIFY_WITH_LLM", True))

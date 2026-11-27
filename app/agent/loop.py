@@ -16,7 +16,7 @@ from ..config import settings
 from ..glossary import load_glossary
 from ..llm import LLMError
 from ..textnorm import lemmas
-from ..verify import Statement, check_statements, cited_divisions, foreign_numbers, foreign_terms
+from ..verify import Source, Statement, check_statements, cited_divisions, foreign_numbers, foreign_terms
 from . import memory, prompts, tools
 from .memory import State
 
@@ -28,6 +28,18 @@ REFUSE_TEXT = ("Этот вопрос не относится к базе рег
 GREET_TEXT = ("Здравствуйте! Я отвечаю на вопросы по регламентам компании: пресейл, расчёт трудозатрат, проектная "
               "деятельность, подрядчики, приёмка, отчётность. Задайте вопрос — и, если можно, назовите подразделение.")
 RE_DONT_KNOW = re.compile(r"не\s+знаю|не\s+уверен|все\s+вариант|любо[ей]|без\s+разницы|не\s+важно|неважно", re.I)
+# Вопрос сразу про все подразделения: сравнение, «где быстрее», «везде ли»
+RE_ALL_DIVISIONS = re.compile(r"в\s+как(ом|их)\s+(из\s+)?(подразделени|дирекци)|во\s+всех|в\s+каждом\s+подразделени|"
+                              r"по\s+всем\s+подразделени|везде|сравни|чем\s+отлича|разниц[аы]\s+между|во\s+всех\s+тр[её]х", re.I)
+RE_DEFINITION = re.compile(r"^\s*(что\s+(такое|значит|означает)|кто\s+так(ой|ая|ие)|расшифр|как\s+расшифр|"
+                           r"что\s+за\s+сокращени|что\s+это\s+за)", re.I)
+RE_THANKS = re.compile(r"^\W*(спасибо|благодар|понял|понятно|ок\b|окей|ясно|пока\b|до свидания)", re.I)
+THANKS_TEXT = "Пожалуйста! Если появятся ещё вопросы по регламентам — пишите."
+TASK_TEXT = ("Я не выполняю задания вроде писем, текстов или расчётов — только отвечаю на вопросы по регламентам компании. "
+             "Если в вашей задаче есть вопрос о том, как по регламенту положено действовать, задайте его — отвечу со ссылкой "
+             "на пункт.")
+PERSONAL_TEXT = ("Вопросы о личных выплатах, отпуске и условиях работы не относятся к регламентам проектной деятельности. "
+                 "Обратитесь, пожалуйста, к своему руководителю или в HR.")
 
 
 # --------------------------------------------------------------------------- публичный интерфейс
@@ -118,13 +130,24 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
     named = [d for d in planned if d in confirmed]
     if not named and (was_awaiting or in_text):
         named = in_text
-    says_dont_know = bool(RE_DONT_KNOW.search(message))
-    dont_know = says_dont_know and (was_awaiting or plan.get("user_does_not_know_division") is True)
+    says_dont_know = bool(RE_DONT_KNOW.search(message)) or (len(in_text) < 2 and bool(RE_ALL_DIVISIONS.search(message)))
+    dont_know = says_dont_know and (was_awaiting or plan.get("user_does_not_know_division") is True
+                                    or bool(RE_ALL_DIVISIONS.search(message)))
     # Сообщение считается ответом на уточняющий вопрос, если в нём подразделение, «не знаю» или оно совсем короткое
     is_reply = was_awaiting and (bool(named) or dont_know or len(message.split()) <= 3)
     if action in ("greet", "refuse") and not is_reply:
         state.awaiting_clarification = False
-        return _result("refused", GREET_TEXT if action == "greet" else REFUSE_TEXT)
+        if action == "greet":
+            return _result("refused", THANKS_TEXT if (RE_THANKS.search(message) and history_has_answer(history))
+                           else GREET_TEXT)
+        kind = str(plan.get("refuse_kind") or "").lower()
+        return _result("refused", TASK_TEXT if kind == "task" else PERSONAL_TEXT if kind == "personal" else REFUSE_TEXT)
+
+    # «Расшифруй РТЗ», «что такое ТКП» — ответ по официальному глоссарию заказчика, без лишних шагов
+    glossary_answer = _glossary_answer(message)
+    if glossary_answer and not was_awaiting:
+        trace.append({"step": "глоссарий", "detail": "термин найден в глоссарии заказчика"})
+        return glossary_answer
 
     fallback = f"{state.question} (уточнение сотрудника: {message})" if was_awaiting and state.question else message
     question = str(plan.get("question") or fallback).strip()
@@ -158,7 +181,7 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
 
     # ---- Шаг 3. Ответ с проверками; модель может запросить ещё поиск или чтение соседних пунктов
     feedback = ""
-    read_more = regenerated = dropped = False
+    read_more = regenerated = leak_regenerated = meaning_regenerated = dropped = False
     searches = 0
     nudged = False
 
@@ -215,6 +238,12 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
 
         if action == "clarify":
             text = str(out.get("question") or "").strip()
+            if (state.divisions or state.all_divisions) and re.search(r"подразделени|дирекци", text, re.I) \
+                    and "division_asked" not in feedback:
+                feedback = ("\nПодразделение уже известно (или сотрудник просит все варианты) — не спрашивай его снова. "
+                            "Ответь по фрагментам, показав нормы подразделений отдельно. division_asked")
+                trace.append({"step": "уточнение", "detail": "повторный вопрос о подразделении заменён ответом"})
+                continue
             if text and state.clarify_count < settings.max_clarifications:
                 options = [str(o).strip() for o in (out.get("options") or []) if str(o).strip()][:5]
                 trace.append({"step": "уточнение", "detail": text})
@@ -232,8 +261,8 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
             statements = check.statements
             # Допущения из вопроса и чужие числа: слово или число есть в вопросе/утверждении, но не в пункте
             leaked = _leaked_terms(statements, full_question, fragments, rules)
-            if leaked and not regenerated:
-                regenerated = True
+            if leaked and not leak_regenerated:
+                leak_regenerated = True
                 feedback = prompts.FEEDBACK_BLOCK.format(problems="\n".join(f"- {p}" for p in leaked.values()))
                 trace.append({"step": "проверка допущений", "detail": f"слова не из регламента: {len(leaked)} — перегенерация"})
                 continue
@@ -254,7 +283,10 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
             # Правило подразделения: норма конкретного подразделения не выдаётся, пока подразделение не установлено
             if not state.divisions and not state.all_divisions:
                 cited = cited_divisions(statements)
-                candidates = _unique([*fragments.divisions(rules), *cited])
+                top = [i.division for i in list(fragments.by_alias.values())[:4] if rules.is_specific(i.division)]
+                candidates = _unique([*top, *cited])
+                if RE_DEFINITION.search(message):  # «что такое ТКП» — подразделение на определение не влияет
+                    candidates = cited
                 if cited and len(candidates) > 1:
                     if state.clarify_count < settings.max_clarifications:
                         trace.append({"step": "проверка подразделения",
@@ -275,8 +307,8 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
                 failed, caveat_ok = _verify_meaning(full_question, statements, caveat_text, fragments, request_id, trace)
                 if not caveat_ok:
                     out["caveat"] = SAFE_CAVEAT
-                if failed and not regenerated:
-                    regenerated = True
+                if failed and not meaning_regenerated:
+                    meaning_regenerated = True
                     feedback = prompts.FEEDBACK_BLOCK.format(problems="\n".join(f"- {p}" for p in failed.values()))
                     continue
                 if failed:
@@ -316,7 +348,7 @@ def _search(queries: list[str], state: State) -> list:
     # чтобы норма каждого гарантированно попала к модели
     targets = state.divisions if len(state.divisions) > 1 else (tools.rules().names if state.all_divisions else [])
     if targets:
-        per_division = max(3, k // len(targets))
+        per_division = max(5, k // 2)
         found = []
         for division in targets:
             found.extend(tools.search(queries, division, per_division))
@@ -333,15 +365,19 @@ def _leaked_terms(statements: list[Statement], question: str, fragments, rules) 
             allowed.update(lemmas(name))
     for term in load_glossary().terms:
         allowed.update(lemmas(f"{term.abbr} {term.full} {' '.join(term.synonyms)}"))
+    for item in fragments.by_alias.values():
+        allowed.update(lemmas(f"{item.doc_title} {item.section_title}"))
     problems: dict[int, str] = {}
     for number, statement in enumerate(statements, start=1):
         quotes = " ".join(s.quote for s in statement.sources)
+        refs = " ".join(f"{s.clause_no} {'.'.join(s.clause_no.split('.')[:1])} {'.'.join(s.clause_no.split('.')[:2])}"
+                        for s in statement.sources)
         words = foreign_terms(statement.text, question, quotes, shown, allowed)
-        numbers = foreign_numbers(statement.text, quotes)
+        numbers = foreign_numbers(statement.text, f"{quotes} {refs}")
         if words or numbers:
             what = ", ".join([*(f"«{w}»" for w in words), *(f"«{n}»" for n in numbers)])
-            problems[number] = (f"Утверждение {number} содержит то, чего нет в цитате ({what}) — это допущение из вопроса "
-                                "или домысел. Пиши только то, что написано в пункте.")
+            problems[number] = (f"Утверждение {number} содержит слова или числа не из цитаты ({what}) — похоже на допущение "
+                                "из вопроса. Не удаляй утверждение: перепиши его словами самого пункта, без этих слов.")
     return problems
 
 
@@ -374,7 +410,8 @@ def _verify_meaning(question: str, statements: list[Statement], caveat: str, fra
     """Проверка смысла моделью: {номер утверждения: замечание} для непрошедших и признак, что оговорка допустима."""
     blocks = []
     for number, statement in enumerate(statements, start=1):
-        quotes = "\n".join(f"  — [{s.label}; подразделение: {s.division or 'общее'}] «{s.quote}»"
+        quotes = "\n".join(f"  — [{s.label}; подразделение: {s.division or 'общее'}] «{s.quote}»\n"
+                           f"    Полный текст пункта: {s.text[:1200]}"
                            for s in statement.sources)
         blocks.append(f"Утверждение {number}: {statement.text}\nЦитаты:\n{quotes}")
     if caveat:
@@ -422,6 +459,25 @@ def _clarify(state: State, text: str, options: list[str]) -> dict:
     state.awaiting_clarification = True
     state.clarifications.append({"q": text, "a": ""})
     return _result("clarify", text, options=options)
+
+
+def history_has_answer(history: str) -> bool:
+    return "Помощник" in history
+
+
+def _glossary_answer(message: str) -> dict | None:
+    """Определение сокращения из глоссария заказчика, если вопрос — именно о расшифровке одного термина."""
+    if not RE_DEFINITION.search(message) or len(message.split()) > 8:
+        return None
+    items = tools.glossary_items(message)
+    if len(items) != 1:
+        return None
+    item = items[0]
+    abbr, full = item.text.split(" — ", 1)
+    statement = Statement(text=f"{abbr} — {full}.", division="",
+                          sources=[Source(alias="F1", key=item.key, quote=item.text, division="", kind="glossary",
+                                          text=item.text, label=item.label, doc_title=item.doc_title)])
+    return _answer([statement], {"caveat": "", "see_also": []}, State())
 
 
 DROPPED_NOTE = ("Часть ответа не удалось подтвердить цитатами из регламентов, и она не показана — ответ может быть "

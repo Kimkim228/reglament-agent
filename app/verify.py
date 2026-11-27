@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 RE_ALNUM = re.compile(r"[^a-zа-я0-9]+")
 # Признаки, по которым утверждение заведомо не подтверждено цитатой (модель обойти их не может)
 RE_LAW = re.compile(r"закон|законодат|кодекс|\bФЗ\b|\bГК\b|\bТК\b|ГОСТ|\bISO\b|постановлени", re.I)
-RE_MUST = re.compile(r"обязател|обязан", re.I)
+RE_MUST = re.compile(r"обязател|обязан|должен быть|должны быть|должна быть", re.I)
 RE_MUST_IN_QUOTE = re.compile(r"обязател|обязан|должен|должн|необходим|запрещ|только|не может|нельзя|не допуска", re.I)
 RE_ABSENT = re.compile(r"не указан|не описан|не предусмотрен|не установлен|не содерж|не определ|не оговорен|"
                        r"нет информац|нет сведени|отсутству|не регламентир", re.I)
@@ -149,7 +149,13 @@ def _unsupported(text: str, quotes: str) -> str:
 RE_NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
 STOP_LEMMAS = frozenset(
     "это быть мочь весь свой который такой если когда также только после перед через между можно нужно надо "
-    "должный сотрудник вопрос ответ работа проект компания делать сделать какой каждый случай время день".split()
+    "должный сотрудник вопрос ответ работа проект компания делать сделать какой каждый случай время день "
+    # слова о том, где и как написано, — не допущения, а ссылка на источник
+    "регламент документ раздел пункт подпункт описать описывать написать указать указывать говориться найти "
+    "ссылка почитать прочитать посмотреть расшифровать расшифровка означать значить называться определение "
+    # общие глаголы и слова вопроса, не несущие факта (числа стережёт отдельная проверка)
+    "длиться длительность происходить проводиться провести заниматься отвечать ответственный участвовать "
+    "разрешить разрешать запросить получить начать начинать сколько срок порядок правило процесс случиться".split()
 )
 
 
@@ -162,11 +168,15 @@ def foreign_terms(text: str, question: str, quotes: str, fragments_text: str, al
     from .textnorm import lemmas
 
     in_sources = set(lemmas(quotes)) | set(lemmas(fragments_text)) | allowed
+    stems = {w[:5] for w in in_sources if len(w) >= 5}  # однокоренные: «длиться» — «длительность»
     asked = set(lemmas(question))
     found = []
     for word in dict.fromkeys(lemmas(text)):
-        if len(word) >= 4 and word in asked and word not in in_sources and word not in STOP_LEMMAS:
-            found.append(word)
+        if len(word) < 4 or word not in asked or word in in_sources or word in STOP_LEMMAS:
+            continue
+        if len(word) >= 5 and word[:5] in stems:
+            continue
+        found.append(word)
     return found
 
 

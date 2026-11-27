@@ -323,3 +323,39 @@ def test_glossary_term_from_question_is_offered_as_source(indexed, monkeypatch):
     result = run("ам это кто, расшифруй")
     assert result["kind"] == "answer"
     assert result["statements"][0]["sources"][0]["label"] == "Глоссарий сокращений"
+
+
+def test_glossary_definition_needs_no_model(indexed, monkeypatch):
+    fake = FakeLLM(monkeypatch, {"планирование": [plan("Что означает РТЗ")]})
+    result = run("расшифруй РТЗ")
+    assert result["kind"] == "answer" and result["text"].startswith("РТЗ — Расчёт трудозатрат")
+    assert fake.steps() == ["планирование"]
+
+
+def test_comparison_question_shows_all_divisions_instead_of_asking(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("В каком подразделении короче срок назначения руководителя проекта")],
+        "ответ": [answer_citing("Техническая дирекция: РП назначают за 1 рабочий день.",
+                                "Срок назначения Руководителя проекта – 1 рабочий день")],
+        "проверка": [OK],
+    })
+    result = run("в каком подразделении быстрее назначают РП?")
+    assert result["kind"] == "answer"
+
+
+def test_thanks_after_answer_is_not_a_greeting(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Срок инициации заявки на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [answer_citing("За 3 рабочих дня.", "не менее чем за 3 рабочих дня до подачи предложения Заказчику")],
+        "проверка": [OK],
+    })
+    first = run("срок заявки в ДБРЦТ?")
+    FakeLLM(monkeypatch, {"планирование": [{"action": "greet"}]})
+    assert run("спасибо", conversation_id=first["conversation_id"])["text"] == loop.THANKS_TEXT
+
+
+def test_refusal_kinds(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {"планирование": [{"action": "refuse", "refuse_kind": "task"}]})
+    assert run("составь письмо заказчику")["text"] == loop.TASK_TEXT
+    FakeLLM(monkeypatch, {"планирование": [{"action": "refuse", "refuse_kind": "personal"}]})
+    assert run("сколько дней отпуска мне положено")["text"] == loop.PERSONAL_TEXT
