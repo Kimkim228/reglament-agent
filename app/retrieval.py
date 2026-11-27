@@ -69,14 +69,56 @@ class Hit:
     score: float
 
 
+API_PREFIX = "api:"
+
+
 class Embedder:
-    """Локальная модель эмбеддингов на CPU (fastembed / ONNX). Загружается лениво."""
+    """Эмбеддинги открытой моделью: локально на CPU (fastembed / ONNX) или через OpenAI-совместимый API.
+
+    EMBED_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 — локально;
+    EMBED_MODEL=api:BAAI/bge-m3 — через API (та же модель разворачивается и локально).
+    """
 
     def __init__(self, model_name: str):
         self.model_name = model_name
+        self.is_api = model_name.startswith(API_PREFIX)
+        self.api_model = model_name[len(API_PREFIX):]
         self._model = None
         self._lock = threading.Lock()
+        self._query_cache: dict[str, np.ndarray] = {}
         self.is_e5 = "e5" in model_name.lower()
+
+    def encode_queries(self, texts: list[str]) -> list[np.ndarray]:
+        """Векторы запросов с кэшем: при поиске по нескольким подразделениям запросы повторяются."""
+        missing = [t for t in dict.fromkeys(texts) if t not in self._query_cache]
+        if missing:
+            for text, vector in zip(missing, self.encode(missing, is_query=True)):
+                self._query_cache[text] = vector
+            while len(self._query_cache) > 2000:
+                self._query_cache.pop(next(iter(self._query_cache)))
+        return [self._query_cache[t] for t in texts]
+
+    def _encode_api(self, texts: list[str]) -> np.ndarray:
+        import httpx
+
+        headers = {"Content-Type": "application/json"}
+        if settings.embed_api_key:
+            headers["Authorization"] = f"Bearer {settings.embed_api_key}"
+        url = settings.embed_base_url.rstrip("/") + "/embeddings"
+        vectors: list[list[float]] = []
+        tokens = 0
+        for start in range(0, len(texts), 16):
+            batch = [t[:6000] for t in texts[start:start + 16]]
+            response = httpx.post(url, headers=headers, json={"model": self.api_model, "input": batch}, timeout=40)
+            response.raise_for_status()
+            payload = response.json()
+            data = sorted(payload["data"], key=lambda entry: entry.get("index", 0))
+            vectors.extend(entry["embedding"] for entry in data)
+            tokens += int((payload.get("usage") or {}).get("total_tokens") or 0)
+        db.execute(
+            "INSERT INTO llm_calls (request_id, step, model, prompt_tokens, completion_tokens, duration_ms, ok, created_at)"
+            " VALUES ('', 'эмбеддинги', ?, ?, 0, 0, 1, ?)", (self.api_model, tokens, db.now()))
+        return np.array(vectors, dtype=np.float32)
 
     def _load(self):
         with self._lock:
@@ -90,7 +132,10 @@ class Embedder:
         if self.is_e5:
             prefix = "query: " if is_query else "passage: "
             texts = [prefix + t for t in texts]
-        vectors = np.array(list(self._load().embed(texts, batch_size=8)), dtype=np.float32)
+        if self.is_api:
+            vectors = self._encode_api(texts)
+        else:
+            vectors = np.array(list(self._load().embed(texts, batch_size=8)), dtype=np.float32)
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         return vectors / np.clip(norms, 1e-9, None)
 
@@ -104,7 +149,9 @@ class SearchIndex:
         self.embedder: Embedder | None = None
         self.common_division = load_division_rules().common
         self._lock = threading.RLock()
-        if settings.embed_model:
+        if settings.embed_model.startswith(API_PREFIX):
+            self.embedder = Embedder(settings.embed_model)
+        elif settings.embed_model:
             try:
                 import fastembed  # noqa: F401
 
@@ -169,17 +216,19 @@ class SearchIndex:
         if not mask.any():
             return []
         fused = np.zeros(len(items), dtype=np.float64)
-        for query in [q for q in dict.fromkeys(q.strip() for q in queries) if q]:
-            expanded = glossary.expand(query)
-            scores = np.where(mask, bm25.get_scores(tokenize(expanded)), -1.0)
+        expanded = [glossary.expand(q) for q in dict.fromkeys(q.strip() for q in queries) if q]
+        query_vectors: list[np.ndarray] = []
+        if vectors is not None and self.embedder is not None and expanded:
+            try:  # все формулировки одним обращением; сбой эмбеддингов не ломает поиск — остаётся BM25
+                query_vectors = self.embedder.encode_queries(expanded)
+            except Exception:
+                log.exception("Ошибка эмбеддинга запроса, поиск выполнен по BM25")
+        for number, query in enumerate(expanded):
+            scores = np.where(mask, bm25.get_scores(tokenize(query)), -1.0)
             self._add_ranks(fused, scores, positive_only=True)
-            if vectors is not None and self.embedder is not None:
-                try:
-                    query_vector = self.embedder.encode([expanded], is_query=True)[0]
-                    dense = np.where(mask, vectors @ query_vector, -1.0)
-                    self._add_ranks(fused, dense, positive_only=False)
-                except Exception:
-                    log.exception("Ошибка эмбеддинга запроса")
+            if query_vectors:
+                dense = np.where(mask, vectors @ query_vectors[number], -1.0)
+                self._add_ranks(fused, dense, positive_only=False)
         order = [int(n) for n in np.argsort(-fused) if fused[n] > 0][:CANDIDATES]
         if not order:
             return []

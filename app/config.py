@@ -73,6 +73,9 @@ class Settings:
 
     # --- Эмбеддинги (локально на CPU). Пусто — работаем только на BM25.
     embed_model: str = field(default_factory=lambda: _env("EMBED_MODEL"))
+    # Для EMBED_MODEL вида «api:<модель>»: адрес и ключ API эмбеддингов (по умолчанию — те же, что у языковой модели)
+    embed_base_url: str = field(default_factory=lambda: _env("EMBED_BASE_URL") or _env("LLM_BASE_URL"))
+    embed_api_key: str = field(default_factory=lambda: _env("EMBED_API_KEY") or _env("LLM_API_KEY"))
     embed_cache_dir: str = field(default_factory=lambda: _env("EMBED_CACHE_DIR", str(ROOT / ".cache" / "models")))
 
     # --- Данные
