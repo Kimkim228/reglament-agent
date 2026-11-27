@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Помощник по регламентам</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-page="chat">
+
+<header class="site-header">
+  <div class="site-header__inner">
+    <div class="site-header__top">
+      <a class="brand" href="./">
+        <span class="brand__mark" aria-hidden="true">§</span>
+        <span class="brand__name">Помощник по регламентам</span>
+      </a>
+      <nav class="nav" aria-label="Разделы">
+        <a href="./" aria-current="page">Чат</a>
+        <a href="analytics.html">Аналитика</a>
+        <a href="demo-mail.html" id="nav-demo-mail">Демо-почта</a>
+      </nav>
+    </div>
+    <div class="site-header__bottom">
+      <p class="tagline">Отвечаю только по регламентам компании. Если ответа нет — передам вопрос в службу качества</p>
+      <div class="email-field">
+        <label for="user-email">Ваша почта <span>(для копии письма в службу качества)</span></label>
+        <input id="user-email" name="user_email" type="email" inputmode="email" autocomplete="email"
+               placeholder="name@company.ru" aria-describedby="user-email-hint">
+        <span class="email-field__hint" id="user-email-hint" hidden>Проверьте адрес — пока копия письма отправлена не будет</span>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="chat" id="chat">
+  <section class="welcome" id="welcome" aria-labelledby="welcome-title">
+    <h1 id="welcome-title">Задайте вопрос по регламентам</h1>
+    <p class="welcome__lead">Отвечу коротко и простым языком. К каждому утверждению — ссылка на пункт регламента:
+      нажмите на неё, чтобы увидеть дословную цитату и полный текст пункта.</p>
+
+    <p class="welcome__label" id="examples-label">Например</p>
+    <ul class="examples" id="examples" aria-labelledby="examples-label">
+      <li><button type="button" class="example-chip">За сколько до подачи предложения заказчику нужно завести заявку на пресейл в ДБРЦТ?</button></li>
+      <li><button type="button" class="example-chip">В какой срок назначают проджекта на проект?</button></li>
+      <li><button type="button" class="example-chip">Можно ли начать работы без подписанного договора?</button></li>
+      <li><button type="button" class="example-chip">Можно ли привлекать самозанятых как субподрядчиков?</button></li>
+      <li><button type="button" class="example-chip">Какая у меня будет премия за сделку?</button></li>
+    </ul>
+
+    <details class="kb" id="kb">
+      <summary id="kb-summary">База знаний</summary>
+      <div class="kb__body">
+        <ul class="kb__list" id="kb-list"></ul>
+        <p class="empty" id="kb-empty">Загружаю список документов…</p>
+        <p class="kb__foot" id="kb-foot" hidden></p>
+      </div>
+    </details>
+  </section>
+
+  <div class="messages" id="messages" role="log" aria-label="Диалог"></div>
+</main>
+
+<footer class="composer">
+  <div class="composer__inner">
+    <form class="composer__form" id="composer-form" autocomplete="off">
+      <label class="visually-hidden" for="message-input">Ваш вопрос</label>
+      <textarea id="message-input" name="message" rows="1" maxlength="4000"
+                placeholder="Вопрос по регламентам…" enterkeyhint="send"></textarea>
+      <button type="submit" class="btn btn--primary" id="send-btn">Отправить</button>
+    </form>
+    <div class="composer__meta">
+      <span class="composer__hint">Enter — отправить, Shift+Enter — новая строка</span>
+      <button type="button" class="btn btn--ghost btn--sm" id="new-chat-btn">Новый диалог</button>
+    </div>
+  </div>
+</footer>
+
+<noscript><p class="alert" style="margin:16px">Для работы помощника включите JavaScript.</p></noscript>
+<script src="app.js"></script>
+</body>
+</html>

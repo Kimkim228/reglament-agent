@@ -347,7 +347,8 @@ def _finish(result: dict, request_id: str, conversation_id: str, state: State, q
         "trace": trace,
     })
     memory.save(conversation_id, state)
-    payload = {k: v for k, v in result.items() if k not in ("type", "text")}
+    # В сообщении хранится весь результат: по нему интерфейс восстанавливает диалог после перезагрузки страницы
+    payload = {k: v for k, v in result.items() if k != "type"}
     result["message_id"] = memory.add_message(conversation_id, "assistant", result["text"], result["kind"], payload)
     if log_query:
         cited = [src["key"] for s in result["statements"] for src in s["sources"]]

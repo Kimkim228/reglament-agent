@@ -91,6 +91,8 @@ def escalate(request: EscalateRequest) -> dict:
 
 @app.get("/api/conversations/{conversation_id}/updates")
 def updates(conversation_id: str, after: int = 0) -> dict:
+    if not db.row("SELECT 1 AS x FROM conversations WHERE id = ?", (conversation_id,)):
+        raise HTTPException(404, "Диалог не найден")
     messages = db.rows(
         "SELECT id, role, kind, content, payload, created_at FROM messages"
         " WHERE conversation_id = ? AND id > ? ORDER BY id",
@@ -260,12 +262,12 @@ async def unhandled(_, error: Exception) -> JSONResponse:
     return JSONResponse({"detail": "Внутренняя ошибка сервера"}, status_code=500)
 
 
-@app.get("/robots.txt")
-def robots() -> FileResponse | JSONResponse:
+@app.get("/robots.txt", response_model=None)
+def robots() -> FileResponse:
     path = WEB_DIR / "robots.txt"
-    if path.exists():
-        return FileResponse(path, media_type="text/plain")
-    return JSONResponse({"detail": "not found"}, status_code=404)
+    if not path.exists():
+        raise HTTPException(404, "not found")
+    return FileResponse(path, media_type="text/plain")
 
 
 if WEB_DIR.exists():

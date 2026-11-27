@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Аналитика — Помощник по регламентам</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-page="analytics">
+
+<header class="site-header">
+  <div class="site-header__inner">
+    <div class="site-header__top">
+      <a class="brand" href="./">
+        <span class="brand__mark" aria-hidden="true">§</span>
+        <span class="brand__name">Помощник по регламентам</span>
+      </a>
+      <nav class="nav" aria-label="Разделы">
+        <a href="./">Чат</a>
+        <a href="analytics.html" aria-current="page">Аналитика</a>
+        <a href="demo-mail.html">Демо-почта</a>
+      </nav>
+    </div>
+  </div>
+</header>
+
+<main class="page">
+  <div class="page__head">
+    <div>
+      <h1>Аналитика для службы качества</h1>
+      <p class="page__lead">О чём спрашивают сотрудники, на что в регламентах нет ответа и сколько стоит один запрос.</p>
+    </div>
+    <div class="page__tools">
+      <span id="updated-at" role="status"></span>
+      <button type="button" class="btn btn--sm" id="refresh-btn">Обновить</button>
+    </div>
+  </div>
+
+  <p class="alert" id="load-error" role="alert" hidden></p>
+
+  <section class="kpi-grid" id="kpi" aria-label="Итоги"></section>
+
+  <section class="card" aria-labelledby="unanswered-title">
+    <h2 id="unanswered-title">Вопросы без ответа в регламентах</h2>
+    <p class="card__hint">Эти вопросы бот передал в службу качества. Те, что задают часто, — кандидаты на доработку регламента.</p>
+    <div class="card__body" id="unanswered"><p class="empty">Загружаю…</p></div>
+  </section>
+
+  <div class="grid-2">
+    <section class="card" aria-labelledby="top-documents-title">
+      <h2 id="top-documents-title">Востребованные документы</h2>
+      <p class="card__hint">Сколько раз документ был процитирован в ответах.</p>
+      <div class="card__body" id="top-documents"><p class="empty">Загружаю…</p></div>
+    </section>
+    <section class="card" aria-labelledby="top-sections-title">
+      <h2 id="top-sections-title">Востребованные разделы</h2>
+      <p class="card__hint">Разделы регламентов, на которые ответы ссылаются чаще всего.</p>
+      <div class="card__body" id="top-sections"><p class="empty">Загружаю…</p></div>
+    </section>
+  </div>
+
+  <div class="grid-2">
+    <section class="card" aria-labelledby="repeated-title">
+      <h2 id="repeated-title">Повторяющиеся вопросы</h2>
+      <p class="card__hint">Что спрашивают чаще всего — независимо от того, нашёлся ли ответ.</p>
+      <div class="card__body" id="repeated"><p class="empty">Загружаю…</p></div>
+    </section>
+    <section class="card" aria-labelledby="cost-title">
+      <h2 id="cost-title">Экономика</h2>
+      <p class="card__hint">Средний расход модели на один запрос сотрудника и разбивка по шагам агента.</p>
+      <div class="card__body" id="cost"><p class="empty">Загружаю…</p></div>
+    </section>
+  </div>
+
+  <section class="card" aria-labelledby="recent-title">
+    <h2 id="recent-title">Последние запросы</h2>
+    <div class="card__body" id="recent"><p class="empty">Загружаю…</p></div>
+  </section>
+</main>
+
+<noscript><p class="alert" style="margin:16px">Для работы страницы включите JavaScript.</p></noscript>
+<script src="app.js"></script>
+</body>
+</html>

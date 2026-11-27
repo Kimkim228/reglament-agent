@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Демо-почта — Помощник по регламентам</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-page="demo-mail">
+
+<header class="site-header">
+  <div class="site-header__inner">
+    <div class="site-header__top">
+      <a class="brand" href="./">
+        <span class="brand__mark" aria-hidden="true">§</span>
+        <span class="brand__name">Помощник по регламентам</span>
+      </a>
+      <nav class="nav" aria-label="Разделы">
+        <a href="./">Чат</a>
+        <a href="analytics.html">Аналитика</a>
+        <a href="demo-mail.html" aria-current="page">Демо-почта</a>
+      </nav>
+    </div>
+  </div>
+</header>
+
+<main class="page">
+  <p class="banner" role="note">
+    <strong>Демо-почта</strong> — имитация почтового клиента службы качества для проверки стенда.
+    В рабочем контуре служба качества отвечает из своей обычной почты, отдельный кабинет не нужен.
+  </p>
+
+  <p class="alert" id="load-error" role="alert" hidden></p>
+
+  <section class="card" id="mail-disabled" hidden>
+    <h1 style="font-size:20px">Демо-почта отключена</h1>
+    <p class="card__hint" id="mail-disabled-text">На этом стенде бот отправляет письма настоящей почтой, а служба качества отвечает из своего почтового клиента.</p>
+  </section>
+
+  <div class="mail" id="mail">
+    <aside class="mail__side" aria-labelledby="threads-title">
+      <h1 class="visually-hidden">Демо-почта</h1>
+      <h2 id="threads-title">Обращения в службу качества</h2>
+      <ul class="thread-list" id="thread-list"></ul>
+      <p class="empty" id="thread-list-empty">Загружаю…</p>
+      <p class="thread-item__meta" id="quality-box" style="margin-top:10px"></p>
+    </aside>
+
+    <section class="mail__main" aria-label="Переписка">
+      <div class="thread__head" id="thread-head"></div>
+      <div class="emails" id="thread-emails"></div>
+
+      <form class="reply" id="reply-form" hidden>
+        <label for="reply-body">Ответ службы качества</label>
+        <textarea id="reply-body" name="body" rows="5"
+                  placeholder="Напишите ответ так, как ответили бы сотруднику в письме"></textarea>
+        <div class="reply__row">
+          <button type="submit" class="btn btn--primary" id="reply-btn">Ответить всем</button>
+          <span class="reply__hint">Письмо уйдёт боту и сотруднику в копии — как при обычном «Ответить всем».</span>
+        </div>
+      </form>
+      <p class="outcome outcome--ok" id="thread-closed" hidden>Обращение закрыто: ответ службы качества принят и добавлен в базу знаний.</p>
+      <p class="outcome" id="reply-outcome" role="status" hidden></p>
+    </section>
+  </div>
+</main>
+
+<noscript><p class="alert" style="margin:16px">Для работы страницы включите JavaScript.</p></noscript>
+<script src="app.js"></script>
+</body>
+</html>
