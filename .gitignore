@@ -1,0 +1,15 @@
+# Регламенты заказчика лежат в отдельном томе и в репозиторий не попадают
+data/regulations/
+# Локальные данные и секреты
+.env
+var/
+*.sqlite3
+*.db
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# Модели эмбеддингов (кэш)
+.cache/
+models/
