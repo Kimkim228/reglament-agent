@@ -29,7 +29,8 @@ GREET_TEXT = ("Здравствуйте! Я отвечаю на вопросы �
               "деятельность, подрядчики, приёмка, отчётность. Задайте вопрос — и, если можно, назовите подразделение.")
 RE_DONT_KNOW = re.compile(r"не\s+знаю|не\s+уверен|все\s+вариант|любо[ей]|без\s+разницы|не\s+важно|неважно", re.I)
 # Вопрос сразу про все подразделения: сравнение, «где быстрее», «везде ли»
-RE_ALL_DIVISIONS = re.compile(r"в\s+как(ом|их)\s+(из\s+)?(подразделени|дирекци)|во\s+всех|в\s+каждом\s+подразделени|"
+RE_ALL_DIVISIONS = re.compile(r"в\s+как(ом|их)\s+(из\s+)?(подразделени|дирекци)|во\s+всех|для\s+всех|"
+                              r"по\s+всем|всех\s+подразделени|в\s+каждом\s+подразделени|"
                               r"по\s+всем\s+подразделени|везде|сравни|чем\s+отлича|разниц[аы]\s+между|во\s+всех\s+тр[её]х", re.I)
 RE_DEFINITION = re.compile(r"^\s*(что\s+(такое|значит|означает)|кто\s+так(ой|ая|ие)|расшифр|как\s+расшифр|"
                            r"что\s+за\s+сокращени|что\s+это\s+за)", re.I)
@@ -99,6 +100,10 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
     rules = tools.rules()
     was_awaiting = state.awaiting_clarification
 
+    if not re.search(r"[A-Za-zА-Яа-яЁё]{2}", message):
+        return _result("refused", "Задайте, пожалуйста, вопрос словами — например: «В какой срок назначают руководителя "
+                                  "проекта в ДБРЦТ?»")
+
     # ---- Шаг 1. Планирование: что спрашивают, о каком подразделении, как искать
     yield _step("Разбираю вопрос…")
     plan = llm.chat_json(
@@ -149,6 +154,7 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
         trace.append({"step": "глоссарий", "detail": "термин найден в глоссарии заказчика"})
         return glossary_answer
 
+    previous_question = state.question
     fallback = f"{state.question} (уточнение сотрудника: {message})" if was_awaiting and state.question else message
     question = str(plan.get("question") or fallback).strip()
     if was_awaiting:
@@ -171,7 +177,8 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
         trace.append({"step": "подразделение", "detail": f"из предыдущего вопроса диалога: {state.divisions[0]}"})
 
     # ---- Шаг 2. Инструмент «поиск»
-    queries = _unique([question, *[str(q) for q in (plan.get("queries") or []) if q]])[:4]
+    original = [previous_question, fallback] if (was_awaiting and previous_question) else []
+    queries = _unique([question, *original, *[str(q) for q in (plan.get("queries") or []) if q]])[:5]
     yield _step("Ищу в регламентах…")
     fragments = tools.Fragments()
     fragments.add(_search(queries, state))
@@ -366,7 +373,7 @@ def _leaked_terms(statements: list[Statement], question: str, fragments, rules) 
     for term in load_glossary().terms:
         allowed.update(lemmas(f"{term.abbr} {term.full} {' '.join(term.synonyms)}"))
     for item in fragments.by_alias.values():
-        allowed.update(lemmas(f"{item.doc_title} {item.section_title}"))
+        allowed.update(lemmas(f"{item.doc_title} {item.section_title} {item.parent_lead}"))
     problems: dict[int, str] = {}
     for number, statement in enumerate(statements, start=1):
         quotes = " ".join(s.quote for s in statement.sources)
