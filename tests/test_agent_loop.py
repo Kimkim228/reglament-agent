@@ -1,0 +1,193 @@
+"""Логика агента на подменённой модели: проверяем правила, а не качество генерации."""
+import pytest
+
+from app import db
+from app.agent import loop
+
+
+class FakeLLM:
+    """Отвечает заранее заданными JSON по названию шага; записывает полученные промпты."""
+
+    def __init__(self, monkeypatch, script: dict[str, list[dict]]):
+        self.script = {step: list(replies) for step, replies in script.items()}
+        self.calls: list[tuple[str, str, str]] = []
+        monkeypatch.setattr(loop.llm, "chat_json", self)
+
+    def __call__(self, step, system, user, request_id="", max_tokens=0):
+        self.calls.append((step, system, user))
+        replies = self.script.get(step)
+        assert replies, f"неожиданный вызов шага «{step}»"
+        reply = replies.pop(0) if len(replies) > 1 else replies[0]
+        return reply(user) if callable(reply) else reply
+
+    def steps(self) -> list[str]:
+        return [c[0] for c in self.calls]
+
+
+def run(message, conversation_id=None, email=""):
+    events = list(loop.run(conversation_id, message, email))
+    assert events[-1]["type"] == "result"
+    assert all(e["type"] == "step" for e in events[:-1])
+    return events[-1]
+
+
+def plan(question, divisions=(), **extra):
+    return {"action": "search", "question": question, "queries": [question], "divisions": list(divisions),
+            "division_basis": "explicit" if divisions else None, "user_does_not_know_division": False, **extra}
+
+
+def alias_of(user_prompt: str, fragment_text: str) -> str:
+    """Псевдоним (F1, F2 …) фрагмента, содержащего данный текст, в промпте шага «ответ»."""
+    alias = ""
+    for line in user_prompt.splitlines():
+        if line.startswith("[F") and "]" in line:
+            alias = line[1:line.index("]")]
+        if alias and fragment_text in line:
+            return alias
+    raise AssertionError(f"фрагмент с текстом «{fragment_text}» не показан модели")
+
+
+def answer_citing(text: str, quote: str, fragment_text: str | None = None):
+    """Ответ модели из одного утверждения с цитатой из фрагмента, где встречается fragment_text."""
+    def build(user_prompt: str) -> dict:
+        alias = alias_of(user_prompt, fragment_text or quote)
+        return {"action": "answer", "caveat": None, "see_also": [],
+                "statements": [{"text": text, "sources": [{"id": alias, "quote": quote}]}]}
+    return build
+
+
+OK = {"results": [{"n": 1, "ok": True, "problem": ""}]}
+
+
+def test_answer_with_named_division(indexed, monkeypatch):
+    fake = FakeLLM(monkeypatch, {
+        "планирование": [plan("За сколько до подачи предложения заказчику инициировать заявку на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [answer_citing("Заявку нужно завести не позже чем за 3 рабочих дня до подачи предложения.",
+                                "не менее чем за 3 рабочих дня до подачи предложения Заказчику")],
+        "проверка": [OK],
+    })
+    result = run("за сколько заводить заявку в ДБРЦТ?")
+    assert result["kind"] == "answer"
+    assert result["statements"][0]["sources"][0]["key"] == "DBR:1.5"
+    assert result["statements"][0]["division"] == "ДБРЦТ"
+    assert fake.steps() == ["планирование", "ответ", "проверка"]
+    assert "Техническая дирекция" not in [c for c in fake.calls if c[0] == "ответ"][0][2]  # фильтр по подразделению
+
+
+def test_division_guard_turns_answer_into_clarification(indexed, monkeypatch):
+    """Модель «забыла» спросить подразделение и ответила по одному регламенту — код не даёт этого сделать."""
+    fake = FakeLLM(monkeypatch, {
+        "планирование": [plan("В какой срок назначается руководитель проекта")],
+        "ответ": [answer_citing("РП назначают за один рабочий день.",
+                                "Срок назначения Руководителя проекта – 1 рабочий день")],
+    })
+    result = run("в какой срок назначают РП?")
+    assert result["kind"] == "clarify"
+    assert "Техническая дирекция" in result["options"] and "ДБРЦТ" in result["options"]
+    assert result["options"][-1] == loop.DONT_KNOW
+    assert "проверка" not in fake.steps()  # до проверки смысла дело не дошло
+
+
+def test_clarification_reply_sets_division_and_answers(indexed, monkeypatch):
+    first = FakeLLM(monkeypatch, {
+        "планирование": [plan("В какой срок назначается руководитель проекта")],
+        "ответ": [{"action": "clarify", "question": "О каком подразделении речь?", "options": ["ДБРЦТ", "Техническая дирекция"]}],
+    })
+    asked = run("в какой срок назначают проджекта?")
+    assert asked["kind"] == "clarify" and first.steps() == ["планирование", "ответ"]
+
+    second = FakeLLM(monkeypatch, {
+        # Планировщик не распознал подразделение — срабатывает запасной разбор ответа сотрудника
+        "планирование": [plan("В какой срок назначается руководитель проекта в ДБРЦТ")],
+        "ответ": [answer_citing("РП назначают не позднее 12 рабочих часов с момента запроса.",
+                                "не позднее 12 рабочих часов с момента запроса")],
+        "проверка": [OK],
+    })
+    answered = run("ДБРЦТ", conversation_id=asked["conversation_id"])
+    assert answered["kind"] == "answer"
+    assert answered["statements"][0]["sources"][0]["key"] == "DBR:7.2"
+    assert "уточняющих вопросов осталось: 2" in [c for c in second.calls if c[0] == "ответ"][0][1]
+
+
+def test_invented_quote_is_regenerated_then_escalated(indexed, monkeypatch):
+    fake = FakeLLM(monkeypatch, {
+        "планирование": [plan("Можно ли привлекать самозанятых как субподрядчиков в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [{"action": "answer", "statements": [
+            {"text": "Да, самозанятых привлекать можно.",
+             "sources": [{"id": "F1", "quote": "самозанятые могут привлекаться в качестве субподрядчиков"}]}]}],
+    })
+    result = run("можно ли самозанятых в ДБРЦТ?", email="user@example.test")
+    assert result["kind"] == "escalated"
+    assert fake.steps() == ["планирование", "ответ", "ответ"]
+    assert "не прошёл проверку" in fake.calls[-1][2]
+    ticket = db.row("SELECT * FROM tickets WHERE id = ?", (result["ticket"]["id"],))
+    assert ticket["status"] == "open" and ticket["user_email"] == "user@example.test"
+    assert result["ticket"]["cc"] == "user@example.test"
+
+
+def test_meaning_check_drops_unsupported_statement(indexed, monkeypatch):
+    fake = FakeLLM(monkeypatch, {
+        "планирование": [plan("Срок инициации заявки на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [answer_citing("Заявку нужно завести за 3 рабочих дня, иначе менеджера оштрафуют.",
+                                "не менее чем за 3 рабочих дня до подачи предложения Заказчику")],
+        "проверка": [{"results": [{"n": 1, "ok": False, "problem": "про штраф в цитате ничего нет"}]}],
+    })
+    result = run("срок заявки в ДБРЦТ")
+    assert result["kind"] == "escalated"  # после перегенерации утверждение снова не прошло — ответ не показан
+    assert fake.steps() == ["планирование", "ответ", "проверка", "ответ", "проверка"]
+
+
+def test_off_topic_is_refused_without_ticket(indexed, monkeypatch):
+    before = db.row("SELECT COUNT(*) AS n FROM tickets")["n"]
+    fake = FakeLLM(monkeypatch, {"планирование": [{"action": "refuse", "reason": "личные выплаты"}]})
+    result = run("какая у меня будет премия за сделку?")
+    assert result["kind"] == "refused" and result["text"] == loop.REFUSE_TEXT
+    assert fake.steps() == ["планирование"]
+    assert db.row("SELECT COUNT(*) AS n FROM tickets")["n"] == before
+
+
+def test_clarification_limit_leads_to_escalation(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Какой порядок согласования")],
+        "ответ": [{"action": "clarify", "question": "Уточните, пожалуйста, детали.", "options": []}],
+    })
+    result = run("какой порядок?")
+    for _ in range(2):
+        assert result["kind"] == "clarify"
+        result = run("не понимаю", conversation_id=result["conversation_id"])
+    assert result["kind"] == "clarify"  # третье уточнение — последнее разрешённое
+    result = run("всё равно не понимаю", conversation_id=result["conversation_id"])
+    assert result["kind"] == "escalated"
+
+
+def test_escalate_by_button_uses_last_question(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Срок инициации заявки на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [answer_citing("За 3 рабочих дня.", "не менее чем за 3 рабочих дня до подачи предложения Заказчику")],
+        "проверка": [OK],
+    })
+    answered = run("срок заявки в ДБРЦТ?")
+    assert answered["kind"] == "answer" and answered["can_escalate"]
+    escalated = loop.escalate(answered["conversation_id"], "boss@example.test")
+    assert escalated["kind"] == "escalated"
+    ticket = db.row("SELECT * FROM tickets WHERE id = ?", (escalated["ticket"]["id"],))
+    assert ticket["question"] == "Срок инициации заявки на пресейл в ДБРЦТ"
+
+
+def test_model_failure_gives_error_result(indexed, monkeypatch):
+    def broken(*args, **kwargs):
+        raise loop.LLMError("провайдер недоступен")
+
+    monkeypatch.setattr(loop.llm, "chat_json", broken)
+    result = run("срок заявки в ДБРЦТ?")
+    assert result["kind"] == "error" and "провайдер недоступен" in result["text"]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("ДБРЦТ", ["ДБРЦТ"]),
+    ("это для техдирекции", []),
+    ("Техническая дирекция", ["Техническая дирекция"]),
+    ("ИБ и ДБРЦТ", ["ДБРЦТ", "Дирекция ИБ"]),
+])
+def test_division_fallback_parser(text, expected):
+    assert loop._divisions_in_text(text, loop.tools.rules()) == expected

@@ -1,0 +1,272 @@
+"""HTTP API и раздача веб-интерфейса. Описание контрактов — docs/CONTRACTS.md."""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import shutil
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Iterator
+
+from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import db, llm
+from .agent import loop as agent
+from .config import ROOT, settings
+from .ingest import ingest_dir, ingest_file, load_division_rules
+from .retrieval import get_index
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("app")
+
+WEB_DIR = ROOT / "web"
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    db.connect()
+    if not db.row("SELECT 1 AS x FROM documents LIMIT 1") and settings.regulations_dir.exists():
+        documents = ingest_dir(settings.regulations_dir)
+        log.info("Проиндексировано документов: %d", len(documents))
+    get_index()
+    try:
+        from .mail.inbound import start_poller
+
+        start_poller()
+    except Exception:
+        log.exception("Почтовый опрос не запущен")
+    yield
+
+
+app = FastAPI(title="Помощник по регламентам", lifespan=lifespan)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    conversation_id: str | None = None
+    user_email: str = ""
+
+
+class EscalateRequest(BaseModel):
+    conversation_id: str
+    user_email: str = ""
+
+
+class DemoReply(BaseModel):
+    ticket_id: int
+    body: str = Field(min_length=1, max_length=8000)
+    from_addr: str = ""
+
+
+RE_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _email(value: str) -> str:
+    value = (value or "").strip()
+    return value if RE_EMAIL.match(value) else ""
+
+
+# --------------------------------------------------------------------------- чат
+
+@app.post("/api/chat")
+def chat(request: ChatRequest) -> StreamingResponse:
+    def stream() -> Iterator[bytes]:
+        for event in agent.run(request.conversation_id, request.message, _email(request.user_email)):
+            yield (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/escalate")
+def escalate(request: EscalateRequest) -> dict:
+    if not db.row("SELECT 1 AS x FROM conversations WHERE id = ?", (request.conversation_id,)):
+        raise HTTPException(404, "Диалог не найден")
+    return agent.escalate(request.conversation_id, _email(request.user_email))
+
+
+@app.get("/api/conversations/{conversation_id}/updates")
+def updates(conversation_id: str, after: int = 0) -> dict:
+    messages = db.rows(
+        "SELECT id, role, kind, content, payload, created_at FROM messages"
+        " WHERE conversation_id = ? AND id > ? ORDER BY id",
+        (conversation_id, after),
+    )
+    for message in messages:
+        message["payload"] = db.loads(message["payload"], {})
+    return {"messages": messages}
+
+
+@app.get("/api/info")
+def info() -> dict:
+    documents = db.rows(
+        "SELECT d.title, d.division, COUNT(c.id) AS clauses FROM documents d LEFT JOIN chunks c ON c.doc_id = d.id"
+        " GROUP BY d.id ORDER BY d.division, d.title"
+    )
+    return {
+        "quality_email": settings.quality_email,
+        "mail_mode": settings.mail_mode,
+        "demo_mail": settings.demo_mail_enabled,
+        "model": settings.llm_model,
+        "embed_model": settings.embed_model if get_index().vectors is not None else "",
+        "divisions": load_division_rules().names,
+        "documents": documents,
+        "faq": (db.row("SELECT COUNT(*) AS n FROM faq WHERE active = 1") or {}).get("n", 0),
+    }
+
+
+@app.get("/api/health")
+def health() -> dict:
+    return {"ok": True, "llm": settings.llm_configured, "items": len(get_index().items)}
+
+
+# --------------------------------------------------------------------------- аналитика
+
+@app.get("/api/analytics")
+def analytics() -> dict:
+    totals = {key: 0 for key in ("queries", "answer", "clarify", "escalated", "refused", "error")}
+    for found in db.rows("SELECT outcome, COUNT(*) AS n FROM queries GROUP BY outcome"):
+        totals[found["outcome"]] = found["n"]
+        totals["queries"] += found["n"]
+    tickets = {r["status"]: r["n"] for r in db.rows("SELECT status, COUNT(*) AS n FROM tickets GROUP BY status")}
+    totals["tickets_open"] = tickets.get("open", 0)
+    totals["tickets_answered"] = tickets.get("answered", 0)
+    totals["faq"] = (db.row("SELECT COUNT(*) AS n FROM faq WHERE active = 1") or {}).get("n", 0)
+
+    unanswered = db.rows(
+        "SELECT question, COUNT(*) AS count, MAX(created_at) AS last_at,"
+        " CASE WHEN SUM(status = 'open') > 0 THEN 'open' ELSE 'answered' END AS status"
+        " FROM tickets GROUP BY lower(question) ORDER BY count DESC, last_at DESC LIMIT 30"
+    )
+    repeated = db.rows(
+        "SELECT MIN(standalone) AS question, COUNT(*) AS count FROM queries"
+        " WHERE standalone != '' AND outcome IN ('answer', 'escalated')"
+        " GROUP BY lower(standalone) HAVING COUNT(*) > 1 ORDER BY count DESC LIMIT 20"
+    )
+
+    document_hits: dict[str, int] = {}
+    section_hits: dict[tuple[str, str], int] = {}
+    chunk_meta = {
+        r["id"]: r for r in db.rows(
+            "SELECT c.id, c.section_no, c.section_title, d.title FROM chunks c JOIN documents d ON d.id = c.doc_id")
+    }
+    for found in db.rows("SELECT cited FROM queries WHERE outcome = 'answer'"):
+        for key in set(db.loads(found["cited"], []) or []):
+            meta = chunk_meta.get(key)
+            if not meta:
+                title, section = "Разъяснения службы качества", "—"
+            else:
+                title, section = meta["title"], f"{meta['section_no']}. {meta['section_title']}"
+            document_hits[title] = document_hits.get(title, 0) + 1
+            section_hits[(title, section)] = section_hits.get((title, section), 0) + 1
+
+    per_request = db.row(
+        "SELECT COUNT(*) AS requests, AVG(calls) AS calls, AVG(p) AS p, AVG(c) AS c FROM ("
+        " SELECT request_id, COUNT(*) AS calls, SUM(prompt_tokens) AS p, SUM(completion_tokens) AS c"
+        " FROM llm_calls WHERE request_id LIKE 'r_%' GROUP BY request_id)"
+    ) or {}
+    avg_p, avg_c = per_request.get("p") or 0, per_request.get("c") or 0
+    duration = db.row("SELECT AVG(duration_ms) AS ms FROM queries WHERE steps > 0") or {}
+    cost = {
+        "requests": per_request.get("requests") or 0,
+        "avg_llm_calls": round(per_request.get("calls") or 0, 2),
+        "avg_prompt_tokens": round(avg_p),
+        "avg_completion_tokens": round(avg_c),
+        "avg_cost_rub": llm.cost_rub(avg_p, avg_c),
+        "avg_duration_ms": round(duration.get("ms") or 0),
+        "by_step": db.rows(
+            "SELECT step, COUNT(*) AS calls, SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens"
+            " FROM llm_calls GROUP BY step ORDER BY SUM(prompt_tokens) DESC"),
+    }
+
+    return {
+        "totals": totals,
+        "unanswered": unanswered,
+        "repeated": repeated,
+        "top_documents": [{"title": t, "count": n} for t, n in sorted(document_hits.items(), key=lambda x: -x[1])[:10]],
+        "top_sections": [{"doc_title": k[0], "section": k[1], "count": n}
+                         for k, n in sorted(section_hits.items(), key=lambda x: -x[1])[:10]],
+        "cost": cost,
+        "recent": db.rows("SELECT created_at, question, outcome, division, steps, duration_ms FROM queries"
+                          " ORDER BY id DESC LIMIT 30"),
+    }
+
+
+# --------------------------------------------------------------------------- демо-почта
+
+@app.get("/api/demo-mail")
+def demo_mail() -> dict:
+    if not settings.demo_mail_enabled:
+        return {"enabled": False, "quality_email": settings.quality_email, "emails": [], "tickets": []}
+    return {
+        "enabled": True,
+        "quality_email": settings.quality_email,
+        "emails": db.rows("SELECT id, ticket_id, direction, from_addr, to_addr, cc_addr, subject, body, delivery, outcome,"
+                          " created_at FROM emails ORDER BY id DESC LIMIT 200"),
+        "tickets": db.rows("SELECT id, question, status, user_email, created_at, answered_at FROM tickets"
+                           " ORDER BY id DESC LIMIT 100"),
+    }
+
+
+@app.post("/api/demo-mail/reply")
+def demo_mail_reply(reply: DemoReply) -> dict:
+    """Имитация ответа из почтового клиента: письмо проходит тот же обработчик, что и пришедшее по IMAP."""
+    if not settings.demo_mail_enabled:
+        raise HTTPException(403, "Демо-почта отключена")
+    ticket = db.row("SELECT * FROM tickets WHERE id = ?", (reply.ticket_id,))
+    if not ticket:
+        raise HTTPException(404, "Обращение не найдено")
+    from .mail.inbound import ingest_reply
+
+    question = ticket["question"]
+    outcome = ingest_reply(
+        from_addr=settings.quality_email,
+        subject=f"Re: [Вопрос по регламентам #{ticket['id']}] {question[:80]}",
+        body=reply.body,
+        in_reply_to=ticket["message_id"],
+        delivery="demo",
+    )
+    return {"outcome": outcome.get("outcome"), "faq_id": outcome.get("faq_id"), "ticket_id": ticket["id"]}
+
+
+# --------------------------------------------------------------------------- загрузка документов
+
+@app.post("/api/admin/upload")
+def upload(file: UploadFile = File(...), x_admin_password: str = Header(default="")) -> dict:
+    """Добавление или обновление регламента без правки кода. Доступ — по паролю администратора."""
+    if not settings.admin_password or x_admin_password != settings.admin_password:
+        raise HTTPException(403, "Неверный пароль администратора")
+    name = Path(file.filename or "").name
+    if not name.lower().endswith(".docx"):
+        raise HTTPException(400, "Поддерживаются только файлы .docx")
+    settings.regulations_dir.mkdir(parents=True, exist_ok=True)
+    target = settings.regulations_dir / name
+    with target.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+    parsed = ingest_file(target)
+    get_index().rebuild()
+    return {"title": parsed.title, "division": parsed.division, "clauses": len(parsed.chunks)}
+
+
+# --------------------------------------------------------------------------- статика
+
+@app.exception_handler(Exception)
+async def unhandled(_, error: Exception) -> JSONResponse:
+    log.exception("Необработанная ошибка: %s", error)
+    return JSONResponse({"detail": "Внутренняя ошибка сервера"}, status_code=500)
+
+
+@app.get("/robots.txt")
+def robots() -> FileResponse | JSONResponse:
+    path = WEB_DIR / "robots.txt"
+    if path.exists():
+        return FileResponse(path, media_type="text/plain")
+    return JSONResponse({"detail": "not found"}, status_code=404)
+
+
+if WEB_DIR.exists():
+    app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
