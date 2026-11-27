@@ -13,7 +13,7 @@ class FakeLLM:
         self.calls: list[tuple[str, str, str]] = []
         monkeypatch.setattr(loop.llm, "chat_json", self)
 
-    def __call__(self, step, system, user, request_id="", max_tokens=0):
+    def __call__(self, step, system, user, request_id="", max_tokens=0, extra=None):
         self.calls.append((step, system, user))
         replies = self.script.get(step)
         assert replies, f"неожиданный вызов шага «{step}»"

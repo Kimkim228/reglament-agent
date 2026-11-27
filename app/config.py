@@ -89,6 +89,8 @@ class Settings:
     max_clarifications: int = field(default_factory=lambda: _env_int("AGENT_MAX_CLARIFICATIONS", 3))
     search_top_k: int = field(default_factory=lambda: _env_int("SEARCH_TOP_K", 8))
     verify_with_llm: bool = field(default_factory=lambda: _env_bool("VERIFY_WITH_LLM", True))
+    # Дополнительные параметры только для шага проверки смысла: проверке можно дать больше времени на рассуждение
+    verify_extra_body: str = field(default_factory=lambda: _env("VERIFY_EXTRA_BODY"))
 
     # --- Почта
     mail_mode: str = field(default_factory=lambda: _env("MAIL_MODE", "demo").lower())  # smtp | demo

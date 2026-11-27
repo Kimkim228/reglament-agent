@@ -32,7 +32,7 @@ def test_info_lists_documents_and_divisions(client):
 
 
 def test_chat_streams_steps_then_single_result(client, monkeypatch):
-    def fake(step, system, user, request_id="", max_tokens=0):
+    def fake(step, system, user, request_id="", max_tokens=0, extra=None):
         return {"action": "refuse", "reason": "не по теме"}
 
     monkeypatch.setattr(loop.llm, "chat_json", fake)

@@ -55,7 +55,8 @@ def extract_json(text: str) -> dict[str, Any]:
     return value
 
 
-def chat_json(step: str, system: str, user: str, request_id: str = "", max_tokens: int = 900) -> dict[str, Any]:
+def chat_json(step: str, system: str, user: str, request_id: str = "", max_tokens: int = 900,
+              extra: dict | None = None) -> dict[str, Any]:
     """Один вызов модели с ответом в виде JSON-объекта.
 
     step — название шага агента для журнала («планирование», «ответ», «проверка», «почта»).
@@ -77,6 +78,8 @@ def chat_json(step: str, system: str, user: str, request_id: str = "", max_token
             body.update(json.loads(settings.llm_extra_body))
         except json.JSONDecodeError:
             log.warning("LLM_EXTRA_BODY — не JSON, параметр проигнорирован")
+    if extra:  # параметры отдельного шага (например, более тщательная проверка) поверх общих
+        body.update(extra)
 
     headers = {"Content-Type": "application/json"}
     if settings.llm_api_key:

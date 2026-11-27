@@ -146,5 +146,35 @@ def _unsupported(text: str, quotes: str) -> str:
     return ""
 
 
+RE_NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+STOP_LEMMAS = frozenset(
+    "это быть мочь весь свой который такой если когда также только после перед через между можно нужно надо "
+    "должный сотрудник вопрос ответ работа проект компания делать сделать какой каждый случай время день".split()
+)
+
+
+def foreign_terms(text: str, question: str, quotes: str, fragments_text: str, allowed: set[str]) -> list[str]:
+    """Слова утверждения, взятые из вопроса, которых нет ни в цитатах, ни в показанных пунктах.
+
+    Так в ответ просачиваются допущения сотрудника: «такси», «по ГК», «КС-2». Слова регламентов,
+    названия подразделений и термины глоссария (allowed) не считаются.
+    """
+    from .textnorm import lemmas
+
+    in_sources = set(lemmas(quotes)) | set(lemmas(fragments_text)) | allowed
+    asked = set(lemmas(question))
+    found = []
+    for word in dict.fromkeys(lemmas(text)):
+        if len(word) >= 4 and word in asked and word not in in_sources and word not in STOP_LEMMAS:
+            found.append(word)
+    return found
+
+
+def foreign_numbers(text: str, quotes: str) -> list[str]:
+    """Числа утверждения, которых нет в цитатах (срок «10 дней», форма «КС-2»)."""
+    in_quotes = set(RE_NUMBER.findall(quotes))
+    return [n for n in dict.fromkeys(RE_NUMBER.findall(text)) if n not in in_quotes]
+
+
 def cited_divisions(statements: list[Statement]) -> list[str]:
     return list(dict.fromkeys(s.division for s in statements if s.division))

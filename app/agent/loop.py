@@ -16,7 +16,7 @@ from ..config import settings
 from ..glossary import load_glossary
 from ..llm import LLMError
 from ..textnorm import lemmas
-from ..verify import Statement, check_statements, cited_divisions
+from ..verify import Statement, check_statements, cited_divisions, foreign_numbers, foreign_terms
 from . import memory, prompts, tools
 from .memory import State
 
@@ -230,6 +230,16 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
                 trace.append({"step": "проверка цитат", "detail": f"замечаний: {len(check.problems)} — перегенерация"})
                 continue
             statements = check.statements
+            # Допущения из вопроса и чужие числа: слово или число есть в вопросе/утверждении, но не в пункте
+            leaked = _leaked_terms(statements, full_question, fragments, rules)
+            if leaked and not regenerated:
+                regenerated = True
+                feedback = prompts.FEEDBACK_BLOCK.format(problems="\n".join(f"- {p}" for p in leaked.values()))
+                trace.append({"step": "проверка допущений", "detail": f"слова не из регламента: {len(leaked)} — перегенерация"})
+                continue
+            if leaked:
+                dropped = True
+                statements = [s for n, s in enumerate(statements, start=1) if n not in leaked]
             if not statements:
                 if widen():
                     yield _step("Ищу по всем подразделениям…")
@@ -314,7 +324,39 @@ def _search(queries: list[str], state: State) -> list:
     return tools.search(queries, None, k)
 
 
+def _leaked_terms(statements: list[Statement], question: str, fragments, rules) -> dict[int, str]:
+    """{номер утверждения: замечание} для утверждений с допущениями из вопроса или числами не из цитат."""
+    shown = "\n".join(i.text for i in fragments.by_alias.values())
+    allowed: set[str] = set()
+    for division in rules.divisions:
+        for name in (division.name, division.short, *division.aliases):
+            allowed.update(lemmas(name))
+    for term in load_glossary().terms:
+        allowed.update(lemmas(f"{term.abbr} {term.full} {' '.join(term.synonyms)}"))
+    problems: dict[int, str] = {}
+    for number, statement in enumerate(statements, start=1):
+        quotes = " ".join(s.quote for s in statement.sources)
+        words = foreign_terms(statement.text, question, quotes, shown, allowed)
+        numbers = foreign_numbers(statement.text, quotes)
+        if words or numbers:
+            what = ", ".join([*(f"«{w}»" for w in words), *(f"«{n}»" for n in numbers)])
+            problems[number] = (f"Утверждение {number} содержит то, чего нет в цитате ({what}) — это допущение из вопроса "
+                                "или домысел. Пиши только то, что написано в пункте.")
+    return problems
+
+
 SAFE_CAVEAT = ("Часть вопроса в регламентах не описана. Если нужен ответ и на неё, нажмите «Спросить службу качества».")
+
+
+def _verify_extra() -> dict | None:
+    if not settings.verify_extra_body:
+        return None
+    try:
+        import json
+
+        return json.loads(settings.verify_extra_body)
+    except ValueError:
+        return None
 
 
 def _clean_caveat(value) -> str:
@@ -342,7 +384,7 @@ def _verify_meaning(question: str, statements: list[Statement], caveat: str, fra
                             prompts.VERIFY_USER.format(question=question, statements="\n\n".join(blocks),
                                                        glossary=tools.glossary_block(
                                                            [*list(fragments.by_alias.values())])),
-                            request_id=request_id, max_tokens=500)
+                            request_id=request_id, max_tokens=900, extra=_verify_extra())
     except LLMError as error:
         log.warning("Проверка смысла не выполнена: %s", error)
         trace.append({"step": "проверка смысла", "detail": "не выполнена: модель недоступна; цитаты проверены кодом"})

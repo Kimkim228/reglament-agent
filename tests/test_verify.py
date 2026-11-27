@@ -121,3 +121,14 @@ def test_obligation_supported_by_quote_passes():
                                "sources": [{"id": "F1", "quote": "SS обязан собрать данные и выложить их в заявку"}]}],
                              registry, DIVISIONS)
     assert check.ok
+
+
+def test_assumptions_from_question_are_detected():
+    from app.verify import foreign_numbers, foreign_terms
+    question = "В выходные ездил на такси до объекта. Компенсируют ли такси?"
+    assert foreign_terms("Расходы, в том числе на такси, оплачиваются из сметы.", question,
+                         "понесенные затраты (командировочные расходы)", "смета проекта", set()) == ["такси"]
+    assert foreign_terms("Расходы оплачиваются из сметы проекта.", question,
+                         "понесенные затраты (командировочные расходы)", "смета проекта", set()) == []
+    assert foreign_numbers("Передача без Акта (КС-2) запрещена", "Передача без подписанного Акта запрещена") == ["2"]
+    assert foreign_numbers("не позднее 2 рабочих дней", "в срок не позднее 2 рабочих дней") == []
