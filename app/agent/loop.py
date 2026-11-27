@@ -109,7 +109,13 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
     # только с подтверждением в словах самого сотрудника — иначе правило «спросить подразделение» обходится.
     in_text = _divisions_in_text(message, rules)
     confirmed = {*in_text, *state.divisions}
-    named = [d for d in _resolve_divisions(plan.get("divisions"), rules) if d in confirmed]
+    planned = _resolve_divisions(plan.get("divisions"), rules)
+    # Опечатки и английский («тех дирекцыя», «Tech Directorate») код не узнает сам: тогда модель обязана
+    # привести дословные слова сотрудника, и они должны действительно быть в сообщении
+    quote = re.sub(r"\s+", " ", str(plan.get("division_quote") or "")).strip().strip("«»\"'").lower()
+    if len(quote) >= 2 and quote in re.sub(r"\s+", " ", message).lower():
+        confirmed.update(planned)
+    named = [d for d in planned if d in confirmed]
     if not named and (was_awaiting or in_text):
         named = in_text
     says_dont_know = bool(RE_DONT_KNOW.search(message))

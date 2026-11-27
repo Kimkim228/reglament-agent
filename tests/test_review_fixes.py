@@ -415,8 +415,8 @@ def test_chat_json_transport_error_does_not_leak_exception_text(iso, monkeypatch
     message = str(caught.value)
     assert "secret-host" not in message and "getaddrinfo" not in message and "11001" not in message
     assert message.strip()
-    assert len(fake.calls) == 2
-    assert [(row["ok"], row["request_id"]) for row in llm_calls()] == [(0, "r_net"), (0, "r_net")]
+    assert len(fake.calls) == 3
+    assert [(row["ok"], row["request_id"]) for row in llm_calls()] == [(0, "r_net")] * 3
 
 
 def test_chat_json_retries_non_json_reply_with_doubled_max_tokens(iso, monkeypatch):
@@ -467,7 +467,7 @@ def test_chat_json_malformed_payload_ends_in_llm_error(iso, monkeypatch, payload
         chat_json("проверка", "system", "user", request_id="r_bad")
 
     logged = llm_calls()
-    assert len(logged) == len(fake.calls) == 2
+    assert len(logged) == len(fake.calls) == 3
     assert all(row["ok"] == 0 for row in logged)
 
 
@@ -478,7 +478,7 @@ def test_chat_json_non_json_http_body_ends_in_llm_error(iso, monkeypatch):
     with pytest.raises(LLMError):
         chat_json("проверка", "system", "user")
 
-    assert len(llm_calls()) == len(fake.calls) == 2
+    assert len(llm_calls()) == len(fake.calls) == 3
 
 
 # ---------------------------------------------------------------------- 8. суточный лимит токенов

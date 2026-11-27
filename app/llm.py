@@ -90,8 +90,8 @@ def chat_json(step: str, system: str, user: str, request_id: str = "", max_token
             raise LLMError("исчерпан суточный лимит токенов стенда")
 
     last_error: Exception | None = None
-    for attempt in range(2):
-        if attempt == 1:  # повтор: ответ мог оборваться по лимиту — даём вдвое больше места
+    for attempt in range(3):  # до двух повторов: связь с провайдером может кратко пропадать
+        if attempt >= 1:  # ответ мог оборваться по лимиту — даём вдвое больше места
             body["max_tokens"] = max_tokens * 2
         started = time.monotonic()
         prompt_tokens = completion_tokens = 0
