@@ -84,7 +84,8 @@ def load_division_rules(path: Path | None = None) -> DivisionRules:
 
 def classify_document(filename: str, rules: DivisionRules, taken_codes: set[str]) -> tuple[str, str]:
     """Возвращает (подразделение, код документа) по названию файла."""
-    name = " " + Path(filename).stem.lower().replace("_", " ") + " "
+    # Имя приводится к словам через пробел: сокращения ловятся по границам слова при любой пунктуации
+    name = " " + " ".join(re.findall(r"[0-9a-zа-яё]+", Path(filename).stem.lower())) + " "
     for item in rules.raw:
         if not any(m in name for m in item.get("match", [])):
             continue
@@ -180,7 +181,8 @@ def parse_docx(path: Path, division: str, code: str) -> ParsedDocument:
             if not RE_SECTION.match(text) and not RE_CLAUSE.match(text) and len(text) < 200:
                 continue
 
-        clause = None if is_list else RE_CLAUSE.match(text)
+        # Абзац с собственным номером («20.3.2. …») — это пункт, даже если в Word он оформлен как элемент списка
+        clause = RE_CLAUSE.match(text)
         section = None if (is_list or clause) else RE_SECTION.match(text)
 
         if clause:

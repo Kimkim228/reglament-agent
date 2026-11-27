@@ -23,8 +23,8 @@ log = logging.getLogger(__name__)
 
 STOPWORDS = frozenset(
     "и в во на по с со для не что как или при к ко от до из за о об а но же ли бы это быть который такой если то так у "
-    "его ее их он она они мы вы я ты этот тот весь все свой мочь должен нужно надо можно ли какой какая какие кто где "
-    "когда чем чего чему также либо ни да нет уже еще только после перед между через над под без".split()
+    "его ее их он она они мы вы я ты этот тот весь все свой мочь должный нужно надо можно ли какой какая какие кто где "
+    "когда чем чего чему также либо ни да нет уже еще только после перед между через над под без чтобы сам".split()
 )
 RRF_K = 60
 CANDIDATES = 30
@@ -251,23 +251,15 @@ class SearchIndex:
     def _balanced(self, order: list[int], fused: np.ndarray, k: int) -> list[int]:
         """Когда подразделение неизвестно, показываем модели лучшие пункты каждого подразделения,
         чтобы она увидела расхождение норм и задала уточняющий вопрос, а не выбрала одну наугад."""
-        eligible = order[:max(2 * k, 12)]
-        groups: dict[str, list[int]] = {}
-        for n in eligible:
-            groups.setdefault(self.items[n].division, []).append(n)
         picked: list[int] = []
-        depth = 0
-        while len(picked) < k and any(depth < len(g) for g in groups.values()):
-            for group in groups.values():
-                if depth < len(group) and len(picked) < k:
-                    picked.append(group[depth])
-            depth += 1
-        for n in order:  # добираем оставшиеся места лучшими по общему рангу
+        for division in dict.fromkeys(self.items[n].division for n in order):  # по два лучших пункта каждого подразделения
+            picked += [n for n in order if self.items[n].division == division][:2]
+        for n in order:  # остальные места — по общему рангу
             if len(picked) >= k:
                 break
             if n not in picked:
                 picked.append(n)
-        return sorted(picked, key=lambda n: -fused[n])
+        return sorted(picked[:k], key=lambda n: -fused[n])
 
     # ------------------------------------------------------------------ чтение
 

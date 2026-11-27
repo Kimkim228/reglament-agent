@@ -14,7 +14,7 @@ from pathlib import Path
 import yaml
 
 from .config import settings
-from .textnorm import lemmas
+from .textnorm import lemmas, words
 
 RE_CYRILLIC = re.compile(r"[А-ЯЁа-яё]")
 
@@ -40,9 +40,11 @@ class Glossary:
 
     def matched(self, text: str) -> list[Term]:
         text_lemmas = lemmas(text)
+        text_words = words(text)
         found = []
         for term in self.terms:
-            if _has_abbr(text, text_lemmas, term) or any(_contains(text_lemmas, p) for p in term.phrases):
+            if _has_abbr(text, text_lemmas, term) or any(
+                    _contains(text_lemmas, p) or _contains(text_words, p) for p in term.phrases):
                 found.append(term)
         return found
 
@@ -94,6 +96,7 @@ def load_glossary(path: str | None = None) -> Glossary:
         synonyms = tuple(str(s).lower() for s in (item.get("synonyms") or []))
         # Расшифровку берём до скобки: «Hardware (оборудование)» → «Hardware»
         variants = [full.split("(")[0], *synonyms]
-        phrases = tuple(dict.fromkeys(tuple(lemmas(v)) for v in variants if lemmas(v)))
+        # и леммы, и словоформы: морфология лемматизирует «допник» и «допника» по-разному
+        phrases = tuple(dict.fromkeys(t for v in variants for t in (tuple(lemmas(v)), tuple(words(v))) if t))
         terms.append(Term(abbr=str(item["abbr"]), full=full, synonyms=synonyms, phrases=phrases))
     return Glossary(terms=tuple(terms))
