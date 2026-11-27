@@ -29,9 +29,13 @@ WEB_DIR = ROOT / "web"
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.connect()
-    if not db.row("SELECT 1 AS x FROM documents LIMIT 1") and settings.regulations_dir.exists():
-        documents = ingest_dir(settings.regulations_dir)
-        log.info("Проиндексировано документов: %d", len(documents))
+    if not db.row("SELECT 1 AS x FROM documents LIMIT 1"):
+        for directory in (settings.regulations_dir, settings.uploads_dir):
+            if directory.exists():
+                try:
+                    log.info("Проиндексировано документов из %s: %d", directory, len(ingest_dir(directory)))
+                except Exception:  # один битый файл не должен мешать запуску
+                    log.exception("Ошибка индексации папки %s", directory)
     get_index()
     try:
         from .mail.inbound import start_poller
@@ -47,13 +51,13 @@ app = FastAPI(title="Помощник по регламентам", lifespan=lif
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
-    conversation_id: str | None = None
-    user_email: str = ""
+    conversation_id: str | None = Field(default=None, max_length=64)
+    user_email: str = Field(default="", max_length=254)
 
 
 class EscalateRequest(BaseModel):
-    conversation_id: str
-    user_email: str = ""
+    conversation_id: str = Field(max_length=64)
+    user_email: str = Field(default="", max_length=254)
 
 
 class DemoReply(BaseModel):
@@ -208,7 +212,7 @@ def demo_mail() -> dict:
         "enabled": True,
         "quality_email": settings.quality_email,
         "emails": db.rows("SELECT id, ticket_id, direction, from_addr, to_addr, cc_addr, subject, body, delivery, outcome,"
-                          " created_at FROM emails ORDER BY id DESC LIMIT 200"),
+                          " created_at FROM emails WHERE ticket_id IS NOT NULL ORDER BY id DESC LIMIT 200"),
         "tickets": db.rows("SELECT id, question, status, user_email, created_at, answered_at FROM tickets"
                            " ORDER BY id DESC LIMIT 100"),
     }
@@ -222,6 +226,8 @@ def demo_mail_reply(reply: DemoReply) -> dict:
     ticket = db.row("SELECT * FROM tickets WHERE id = ?", (reply.ticket_id,))
     if not ticket:
         raise HTTPException(404, "Обращение не найдено")
+    if ticket["status"] != "open":
+        raise HTTPException(409, "По этому обращению ответ уже получен")
     from .mail.inbound import ingest_reply
 
     question = ticket["question"]
@@ -245,11 +251,19 @@ def upload(file: UploadFile = File(...), x_admin_password: str = Header(default=
     name = Path(file.filename or "").name
     if not name.lower().endswith(".docx"):
         raise HTTPException(400, "Поддерживаются только файлы .docx")
-    settings.regulations_dir.mkdir(parents=True, exist_ok=True)
-    target = settings.regulations_dir / name
-    with target.open("wb") as out:
+    # Папка регламентов в контейнере подключена только для чтения, поэтому загрузки лежат в томе данных
+    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
+    temporary = settings.uploads_dir / (name + ".tmp")
+    with temporary.open("wb") as out:
         shutil.copyfileobj(file.file, out)
-    parsed = ingest_file(target)
+    target = settings.uploads_dir / name
+    try:
+        temporary.replace(target)
+        parsed = ingest_file(target)
+    except Exception:
+        log.exception("Не удалось разобрать загруженный файл %s", name)
+        target.unlink(missing_ok=True)
+        raise HTTPException(400, "Не удалось разобрать документ") from None
     get_index().rebuild()
     return {"title": parsed.title, "division": parsed.division, "clauses": len(parsed.chunks)}
 

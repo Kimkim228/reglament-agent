@@ -180,7 +180,8 @@ def test_model_failure_gives_error_result(indexed, monkeypatch):
 
     monkeypatch.setattr(loop.llm, "chat_json", broken)
     result = run("срок заявки в ДБРЦТ?")
-    assert result["kind"] == "error" and "провайдер недоступен" in result["text"]
+    assert result["kind"] == "error" and "недоступна" in result["text"]
+    assert "провайдер недоступен" not in result["text"]  # детали ошибки остаются в журнале
 
 
 @pytest.mark.parametrize("text,expected", [
@@ -191,3 +192,81 @@ def test_model_failure_gives_error_result(indexed, monkeypatch):
 ])
 def test_division_fallback_parser(text, expected):
     assert loop._divisions_in_text(text, loop.tools.rules()) == expected
+
+
+def test_off_topic_during_clarification_is_refused_not_escalated(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("В какой срок назначается руководитель проекта")],
+        "ответ": [{"action": "clarify", "question": "О каком подразделении речь?", "options": ["ДБРЦТ"]}],
+    })
+    asked = run("в какой срок назначают РП?")
+    assert asked["kind"] == "clarify"
+
+    before = db.row("SELECT COUNT(*) AS n FROM tickets")["n"]
+    fake = FakeLLM(monkeypatch, {"планирование": [{"action": "refuse", "reason": "личные выплаты"}]})
+    result = run("а какая у меня будет премия за эту сделку в этом квартале?", conversation_id=asked["conversation_id"])
+    assert result["kind"] == "refused" and fake.steps() == ["планирование"]
+    assert db.row("SELECT COUNT(*) AS n FROM tickets")["n"] == before
+
+
+def test_escalation_button_does_not_bypass_refusal(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {"планирование": [{"action": "refuse", "reason": "не по теме"}]})
+    refused = run("напиши за меня письмо заказчику")
+    before = db.row("SELECT COUNT(*) AS n FROM tickets")["n"]
+    again = loop.escalate(refused["conversation_id"], "user@example.test")
+    assert again["kind"] == "refused"
+    assert db.row("SELECT COUNT(*) AS n FROM tickets")["n"] == before
+
+
+def test_inherited_division_is_dropped_when_it_gives_no_answer(indexed, monkeypatch):
+    """Подразделение из прошлого вопроса не должно приводить к ложной эскалации следующего."""
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Срок инициации заявки на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [answer_citing("За 3 рабочих дня.", "не менее чем за 3 рабочих дня до подачи предложения Заказчику")],
+        "проверка": [OK],
+    })
+    first = run("срок заявки в ДБРЦТ?")
+    assert first["kind"] == "answer"
+
+    def second_answer(user_prompt: str) -> dict:
+        if "TPS самостоятельно валидирует" not in user_prompt:  # с фильтром ДБРЦТ нужного пункта нет
+            return {"action": "escalate", "reason": "нет во фрагментах"}
+        return answer_citing("Спецификацию проверяет TPS.", "TPS самостоятельно валидирует спецификацию по направлениям")(user_prompt)
+
+    fake = FakeLLM(monkeypatch, {
+        "планирование": [plan("Кто валидирует спецификацию")],
+        "ответ": [second_answer],
+        "проверка": [OK],
+    })
+    second = run("кто валидирует спецификацию?", conversation_id=first["conversation_id"])
+    assert fake.steps()[:3] == ["планирование", "ответ", "ответ"]  # второй заход — уже без фильтра
+    assert second["kind"] in ("answer", "clarify")                  # но не эскалация
+    assert not db.rows("SELECT id FROM tickets WHERE conversation_id = ?", (first["conversation_id"],))
+
+
+def test_ticket_division_is_single_name_or_empty(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Можно ли привлекать самозанятых", user_does_not_know_division=True)],
+        "ответ": [{"action": "escalate", "reason": "нет в регламентах"}],
+    })
+    result = run("можно ли самозанятых? подразделение не знаю")
+    assert result["kind"] == "escalated"
+    assert db.row("SELECT division FROM tickets WHERE id = ?", (result["ticket"]["id"],))["division"] == ""
+
+
+def test_dropped_statement_adds_caveat(indexed, monkeypatch):
+    def two_statements(user_prompt: str) -> dict:
+        good = answer_citing("Заявку заводят минимум за 3 рабочих дня.",
+                             "не менее чем за 3 рабочих дня до подачи предложения Заказчику")(user_prompt)
+        good["statements"].append({"text": "Иначе менеджера штрафуют.",
+                                   "sources": [{"id": "F1", "quote": "менеджер получает штраф за просрочку заявки"}]})
+        return good
+
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Срок инициации заявки на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [two_statements],
+        "проверка": [OK],
+    })
+    result = run("срок заявки в ДБРЦТ и что будет за просрочку?")
+    assert result["kind"] == "answer" and len(result["statements"]) == 1
+    assert "не удалось подтвердить" in result["caveat"]

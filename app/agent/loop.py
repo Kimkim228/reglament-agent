@@ -46,7 +46,7 @@ def run(conversation_id: str | None, message: str, user_email: str = "") -> Iter
         result = yield from _process(request_id, conversation_id, state, message, history, email, trace)
     except LLMError as error:
         log.warning("Ошибка модели: %s", error)
-        result = _result("error", f"Не удалось получить ответ модели: {error}. Попробуйте ещё раз или обратитесь "
+        result = _result("error", "Языковая модель сейчас недоступна. Попробуйте ещё раз через минуту или обратитесь "
                                   f"в службу качества: {settings.quality_email}.")
     except Exception:
         log.exception("Сбой агента")
@@ -68,8 +68,12 @@ def escalate(conversation_id: str, user_email: str = "", reason: str = "по з�
                       (conversation_id,))
         question = (last or {}).get("content", "")
     trace: list[dict] = []
-    if not question:
+    last_kind = (db.row("SELECT kind FROM messages WHERE conversation_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1",
+                        (conversation_id,)) or {}).get("kind", "")
+    if not question or not last_kind:
         result = _result("error", "Сначала задайте вопрос — тогда я смогу передать его в службу качества.")
+    elif last_kind == "refused":
+        result = _result("refused", REFUSE_TEXT)
     else:
         result = _escalate(conversation_id, state, question, reason, email, trace)
     return _finish(result, request_id, conversation_id, state, question, trace, started, log_query=bool(question))
@@ -88,7 +92,6 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
         "планирование",
         prompts.PLANNER_SYSTEM.format(
             divisions="\n".join(f"- {d.name} (говорят также: {', '.join(d.aliases[:4])})" for d in rules.divisions),
-            division_terms=tools.division_terms(),
             glossary=load_glossary().prompt_block(),
         ),
         prompts.PLANNER_USER.format(
@@ -96,17 +99,23 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
             history=history,
             message=message,
         ),
-        request_id=request_id, max_tokens=400,
+        request_id=request_id, max_tokens=500,
     )
     action = str(plan.get("action") or "search").lower()
     trace.append({"step": "планирование", "detail": f"{action}: {plan.get('reason') or ''}".strip()})
 
-    if action == "greet" and not was_awaiting:
-        return _result("refused", GREET_TEXT)
-    if action == "refuse" and not was_awaiting:
-        return _result("refused", REFUSE_TEXT)
+    named = _resolve_divisions(plan.get("divisions"), rules)
+    if not named and was_awaiting:
+        named = _divisions_in_text(message, rules)
+    dont_know = plan.get("user_does_not_know_division") is True or bool(was_awaiting and RE_DONT_KNOW.search(message))
+    # Сообщение считается ответом на уточняющий вопрос, если в нём подразделение, «не знаю» или оно совсем короткое
+    is_reply = was_awaiting and (bool(named) or dont_know or len(message.split()) <= 3)
+    if action in ("greet", "refuse") and not is_reply:
+        state.awaiting_clarification = False
+        return _result("refused", GREET_TEXT if action == "greet" else REFUSE_TEXT)
 
-    question = str(plan.get("question") or message).strip()
+    fallback = f"{state.question} (уточнение сотрудника: {message})" if was_awaiting and state.question else message
+    question = str(plan.get("question") or fallback).strip()
     if was_awaiting:
         if state.clarifications:
             state.clarifications[-1]["a"] = message
@@ -116,15 +125,15 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
         state.clarifications = []
     state.question = question
 
-    named = _resolve_divisions(plan.get("divisions"), rules)
-    if not named and was_awaiting:
-        named = _divisions_in_text(message, rules)
+    # Подразделение, названное в одном из прошлых вопросов диалога: применяем, но перепроверяем без фильтра,
+    # если по нему ничего не нашлось
+    inherited = not was_awaiting and not named and len(state.divisions) == 1
     if named:
         state.divisions, state.all_divisions = named, False
-    elif plan.get("user_does_not_know_division") is True or (was_awaiting and RE_DONT_KNOW.search(message)):
+    elif dont_know and not state.divisions:
         state.divisions, state.all_divisions = [], True
-    if named and plan.get("division_basis") == "term":
-        trace.append({"step": "подразделение", "detail": f"определено по терминам вопроса: {', '.join(named)}"})
+    if inherited:
+        trace.append({"step": "подразделение", "detail": f"из предыдущего вопроса диалога: {state.divisions[0]}"})
 
     # ---- Шаг 2. Инструмент «поиск»
     queries = _unique([question, *[str(q) for q in (plan.get("queries") or []) if q]])[:4]
@@ -136,7 +145,21 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
 
     # ---- Шаг 3. Ответ с проверками; модель может запросить ещё поиск или чтение соседних пунктов
     feedback = ""
-    searched_again = read_more = regenerated = False
+    searched_again = read_more = regenerated = dropped = False
+
+    def widen() -> bool:
+        """Подразделение взято из прошлого вопроса и ответа по нему нет — ищем заново по всем подразделениям."""
+        nonlocal inherited, fragments, feedback
+        if not inherited:
+            return False
+        inherited = False
+        state.divisions = []
+        fragments = tools.Fragments()
+        fragments.add(_search(queries, state))
+        feedback = ""
+        trace.append({"step": "поиск без фильтра", "detail": f"по прежнему подразделению ответа нет; фрагментов: {len(fragments)}"})
+        return True
+
     specific = {d for d in rules.names}
     full_question = _question_with_clarifications(question, state)
 
@@ -185,9 +208,15 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
                 continue
             statements = check.statements
             if not statements:
+                if widen():
+                    yield _step("Ищу по всем подразделениям…")
+                    continue
                 return _escalate(conversation_id, state, question,
                                  "Ответ не удалось подтвердить дословными цитатами из регламентов.", email, trace)
-            trace.append({"step": "проверка цитат", "detail": f"подтверждено утверждений: {len(statements)}"})
+            if check.problems:  # часть утверждений не подтвердилась и после перегенерации — они не показываются
+                dropped = True
+            trace.append({"step": "проверка цитат", "detail": f"подтверждено утверждений: {len(statements)}"
+                                                                + (", часть отброшена" if check.problems else "")})
 
             # Правило подразделения: норма конкретного подразделения не выдаётся, пока подразделение не установлено
             if not state.divisions and not state.all_divisions:
@@ -200,6 +229,9 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
                         return _clarify(state, "Уточните, пожалуйста, о каком подразделении идёт речь: "
                                                "в регламентах разных подразделений порядок отличается.",
                                         [*candidates, DONT_KNOW])
+                    if len(cited) < 2:
+                        return _escalate(conversation_id, state, question,
+                                         "Подразделение не удалось установить после уточнений.", email, trace)
                 elif cited:
                     trace.append({"step": "проверка подразделения",
                                   "detail": f"тема есть только в регламентах: {cited[0]}"})
@@ -212,14 +244,18 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
                     feedback = prompts.FEEDBACK_BLOCK.format(problems="\n".join(f"- {p}" for p in failed.values()))
                     continue
                 if failed:
+                    dropped = True
                     statements = [s for n, s in enumerate(statements, start=1) if n not in failed]
                     if not statements:
                         return _escalate(conversation_id, state, question,
                                          "Ответ не прошёл проверку на соответствие регламентам.", email, trace)
 
-            return _answer(statements, out, state)
+            return _answer(statements, out, state, dropped)
 
         if action == "escalate":
+            if widen():
+                yield _step("Ищу по всем подразделениям…")
+                continue
             return _escalate(conversation_id, state, question, str(out.get("reason") or "В регламентах нет ответа."),
                              email, trace)
 
@@ -236,10 +272,13 @@ def _search(queries: list[str], state: State) -> list:
     k = settings.search_top_k
     if len(state.divisions) == 1:
         return tools.search(queries, state.divisions[0], k)
-    if len(state.divisions) > 1:  # комплексный проект: добираем фрагменты по каждому подразделению отдельно
-        per_division = max(3, k // len(state.divisions))
+    # Комплексный проект или «не знаю подразделение»: фрагменты добираются по каждому подразделению отдельно,
+    # чтобы норма каждого гарантированно попала к модели
+    targets = state.divisions if len(state.divisions) > 1 else (tools.rules().names if state.all_divisions else [])
+    if targets:
+        per_division = max(3, k // len(targets))
         found = []
-        for division in state.divisions:
+        for division in targets:
             found.extend(tools.search(queries, division, per_division))
         return found
     return tools.search(queries, None, k)
@@ -249,18 +288,27 @@ def _verify_meaning(question: str, statements: list[Statement], request_id: str,
     """Проверка смысла моделью. Возвращает {номер утверждения: замечание} для непрошедших."""
     blocks = []
     for number, statement in enumerate(statements, start=1):
-        quotes = "\n".join(f"  — «{s.quote}»" for s in statement.sources)
+        quotes = "\n".join(f"  — [{s.label}; подразделение: {s.division or 'общее'}] «{s.quote}»"
+                           for s in statement.sources)
         blocks.append(f"Утверждение {number}: {statement.text}\nЦитаты:\n{quotes}")
     try:
         out = llm.chat_json("проверка", prompts.VERIFY_SYSTEM,
                             prompts.VERIFY_USER.format(question=question, statements="\n\n".join(blocks)),
                             request_id=request_id, max_tokens=400)
     except LLMError as error:
-        trace.append({"step": "проверка смысла", "detail": f"пропущена: {error}"})
+        log.warning("Проверка смысла не выполнена: %s", error)
+        trace.append({"step": "проверка смысла", "detail": "не выполнена: модель недоступна; цитаты проверены кодом"})
+        return {}
+    results = out.get("results")
+    if not isinstance(results, list) or not results:
+        trace.append({"step": "проверка смысла", "detail": "не выполнена: модель вернула пустой результат; цитаты проверены кодом"})
         return {}
     failed: dict[int, str] = {}
-    for entry in out.get("results") or []:
-        if not isinstance(entry, dict) or entry.get("ok") is not False:
+    for entry in results:
+        if not isinstance(entry, dict):
+            continue
+        ok = entry.get("ok")
+        if ok is True or str(ok).strip().lower() in ("true", "да", "1", "yes"):
             continue
         try:
             number = int(entry.get("n"))
@@ -281,9 +329,15 @@ def _clarify(state: State, text: str, options: list[str]) -> dict:
     return _result("clarify", text, options=options)
 
 
-def _answer(statements: list[Statement], out: dict, state: State) -> dict:
+DROPPED_NOTE = ("Часть ответа не удалось подтвердить цитатами из регламентов, и она не показана — ответ может быть "
+                "неполным. При необходимости спросите службу качества.")
+
+
+def _answer(statements: list[Statement], out: dict, state: State, dropped: bool = False) -> dict:
     caveat = out.get("caveat")
     caveat = "" if caveat in (None, "null", "None") else str(caveat).strip()
+    if dropped:
+        caveat = f"{caveat} {DROPPED_NOTE}".strip()
     see_also = [str(s).strip() for s in (out.get("see_also") or []) if str(s).strip()][:4]
     state.awaiting_clarification = False
 
@@ -309,13 +363,20 @@ def _answer(statements: list[Statement], out: dict, state: State) -> dict:
 
 def _escalate(conversation_id: str, state: State, question: str, reason: str, email: str, trace: list[dict]) -> dict:
     context = "\n".join(f"Уточнение помощника: {c['q']}\nОтвет сотрудника: {c['a'] or '—'}" for c in state.clarifications)
-    ticket = tools.create_ticket(conversation_id, question, context, reason, _division_text(state), email)
+    division = state.divisions[0] if len(state.divisions) == 1 else ""
+    ticket = tools.create_ticket(conversation_id, question, context, reason, division, email)
     state.awaiting_clarification = False
     trace.append({"step": "эскалация", "detail": f"обращение №{ticket['id']}: {reason}"})
     copy = f" Вы в копии письма ({email})." if email else " Укажите свою почту — и следующие письма я буду отправлять с вами в копии."
     text = (f"В регламентах я не нашёл однозначного ответа на этот вопрос, поэтому не буду гадать. "
             f"Я отправил вопрос в службу качества ({ticket['quality_email']}).{copy} "
             f"Ответ придёт по почте и появится в этом чате. Обращение №{ticket['id']}.")
+    if str(ticket.get("delivery", "")).startswith("error"):
+        log.error("Письмо по обращению №%s не отправлено: %s", ticket["id"], ticket["delivery"])
+        trace.append({"step": "эскалация", "detail": "письмо не отправлено"})
+        text = (f"В регламентах я не нашёл однозначного ответа на этот вопрос, поэтому не буду гадать. "
+                f"Обращение №{ticket['id']} сохранено, но письмо в службу качества отправить не удалось. "
+                f"Напишите, пожалуйста, напрямую: {ticket['quality_email']}.")
     if ticket.get("duplicate"):
         text = (f"Этот вопрос уже передан в службу качества ({ticket['quality_email']}), обращение №{ticket['id']}. "
                 "Как только придёт ответ, он появится в этом чате.")

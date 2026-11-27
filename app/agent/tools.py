@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
 from .. import db
 from ..config import settings
 from ..glossary import load_glossary
 from ..ingest import DivisionRules, load_division_rules
-from ..retrieval import Item, SearchIndex, get_index, tokenize
+from ..retrieval import Item, get_index
 
 log = logging.getLogger(__name__)
 
@@ -77,34 +78,6 @@ def rules() -> DivisionRules:
     return load_division_rules()
 
 
-def division_terms(index: SearchIndex | None = None) -> str:
-    """Сокращения из глоссария, которые встречаются в регламентах только одного подразделения.
-
-    Вычисляется по текущему индексу, поэтому остаётся верным после загрузки новых документов.
-    """
-    index = index or get_index()
-    division_rules = rules()
-    counts: dict[str, dict[str, int]] = {}
-    for item in index.items:
-        if item.kind != "clause" or not division_rules.is_specific(item.division):
-            continue
-        tokens = set(tokenize(item.text))
-        for term in load_glossary().terms:
-            token = tokenize(term.abbr)
-            if len(token) == 1 and token[0] in tokens:
-                counts.setdefault(term.abbr, {}).setdefault(item.division, 0)
-                counts[term.abbr][item.division] += 1
-    unique: dict[str, list[str]] = {}
-    for abbr, per_division in counts.items():
-        if len(per_division) == 1:
-            division, count = next(iter(per_division.items()))
-            if count >= 3:
-                unique.setdefault(division, []).append(abbr)
-    if not unique:
-        return "(нет)"
-    return "\n".join(f"- {division}: {', '.join(sorted(terms))}" for division, terms in unique.items())
-
-
 def create_ticket(conversation_id: str, question: str, context: str, reason: str, division: str, user_email: str) -> dict:
     """Инструмент «эскалация»: создаёт обращение и отправляет письмо в службу качества."""
     existing = db.row(
@@ -119,6 +92,13 @@ def create_ticket(conversation_id: str, question: str, context: str, reason: str
         " VALUES (?,?,?,?,?,?, 'open', ?)",
         (conversation_id, question, context, reason, division, user_email, db.now()),
     )
+    # Публичный стенд не должен превращаться в рассылку: сверх часового лимита обращение сохраняется без письма
+    hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
+    recent = (db.row("SELECT COUNT(*) AS n FROM tickets WHERE created_at >= ?", (hour_ago,)) or {"n": 0})["n"]
+    if settings.max_tickets_per_hour and recent > settings.max_tickets_per_hour:
+        log.warning("Обращение %s сохранено без письма: превышен лимит %d писем в час", ticket_id, settings.max_tickets_per_hour)
+        return {"id": ticket_id, "quality_email": settings.quality_email, "cc": user_email,
+                "delivery": "error:превышен лимит писем в час"}
     delivery = "demo"
     try:
         from ..mail.outbound import send_escalation

@@ -60,7 +60,10 @@ class Settings:
     llm_api_key: str = field(default_factory=lambda: _env("LLM_API_KEY"))
     llm_model: str = field(default_factory=lambda: _env("LLM_MODEL"))
     llm_json_mode: bool = field(default_factory=lambda: _env_bool("LLM_JSON_MODE", True))
-    llm_timeout: float = field(default_factory=lambda: _env_float("LLM_TIMEOUT", 60.0))
+    llm_timeout: float = field(default_factory=lambda: _env_float("LLM_TIMEOUT", 40.0))
+    # Защита публичного стенда: суточный предел токенов (0 — без предела) и число писем в час
+    daily_token_limit: int = field(default_factory=lambda: _env_int("LLM_DAILY_TOKEN_LIMIT", 5_000_000))
+    max_tickets_per_hour: int = field(default_factory=lambda: _env_int("MAX_TICKETS_PER_HOUR", 30))
     llm_extra_body: str = field(default_factory=lambda: _env("LLM_EXTRA_BODY"))
     # Цена официального провайдера модели за 1 млн токенов — для расчёта стоимости запроса
     price_in: float = field(default_factory=lambda: _env_float("LLM_PRICE_IN_PER_1M", 0.0))
@@ -105,6 +108,10 @@ class Settings:
     # --- Доступ
     admin_password: str = field(default_factory=lambda: _env("ADMIN_PASSWORD"))
     demo_mail_enabled: bool = field(default_factory=lambda: _env_bool("DEMO_MAIL_ENABLED", True))
+
+    @property
+    def uploads_dir(self) -> Path:
+        return self.var_dir / "uploads"
 
     @property
     def db_path(self) -> Path:

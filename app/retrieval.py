@@ -90,7 +90,7 @@ class Embedder:
         if self.is_e5:
             prefix = "query: " if is_query else "passage: "
             texts = [prefix + t for t in texts]
-        vectors = np.array(list(self._load().embed(texts)), dtype=np.float32)
+        vectors = np.array(list(self._load().embed(texts, batch_size=8)), dtype=np.float32)
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         return vectors / np.clip(norms, 1e-9, None)
 

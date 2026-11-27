@@ -41,13 +41,13 @@ def extract_json(text: str) -> dict[str, Any]:
     if fenced:
         text = fenced.group(1)
     try:
-        value = json.loads(text)
+        value = json.loads(text, strict=False)
     except json.JSONDecodeError:
         start, end = text.find("{"), text.rfind("}")
         if start < 0 or end <= start:
             raise LLMError("Модель вернула не JSON") from None
         try:
-            value = json.loads(text[start:end + 1])
+            value = json.loads(text[start:end + 1], strict=False)
         except json.JSONDecodeError as error:
             raise LLMError(f"Модель вернула некорректный JSON: {error}") from None
     if not isinstance(value, dict):
@@ -83,15 +83,24 @@ def chat_json(step: str, system: str, user: str, request_id: str = "", max_token
         headers["Authorization"] = f"Bearer {settings.llm_api_key}"
     url = settings.llm_base_url.rstrip("/") + "/chat/completions"
 
+    if settings.daily_token_limit:
+        spent = db.row("SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS n FROM llm_calls"
+                       " WHERE created_at >= ?", (db.now()[:10],)) or {"n": 0}
+        if spent["n"] >= settings.daily_token_limit:
+            raise LLMError("исчерпан суточный лимит токенов стенда")
+
     last_error: Exception | None = None
     for attempt in range(2):
+        if attempt == 1:  # повтор: ответ мог оборваться по лимиту — даём вдвое больше места
+            body["max_tokens"] = max_tokens * 2
         started = time.monotonic()
         prompt_tokens = completion_tokens = 0
         ok = False
         try:
             response = _http().post(url, headers=headers, json=body)
             if response.status_code >= 400:
-                raise LLMError(f"Провайдер модели ответил {response.status_code}: {response.text[:300]}")
+                log.warning("Провайдер модели ответил %s: %s", response.status_code, response.text[:300])
+                raise LLMError(f"провайдер модели ответил с кодом {response.status_code}")
             payload = response.json()
             usage = payload.get("usage") or {}
             prompt_tokens = int(usage.get("prompt_tokens") or 0)
@@ -100,7 +109,11 @@ def chat_json(step: str, system: str, user: str, request_id: str = "", max_token
             result = extract_json(content)
             ok = True
             return result
-        except (httpx.HTTPError, LLMError, ValueError) as error:
+        except httpx.HTTPError as error:
+            last_error = LLMError(f"нет связи с провайдером модели ({type(error).__name__})")
+            log.warning("Шаг «%s», попытка %d: %r", step, attempt + 1, error)
+            continue
+        except (LLMError, ValueError, AttributeError, TypeError, KeyError, IndexError) as error:
             last_error = error
             log.warning("Шаг «%s», попытка %d: %s", step, attempt + 1, error)
         finally:
