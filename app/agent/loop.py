@@ -181,7 +181,10 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
     queries = _unique([question, *original, *[str(q) for q in (plan.get("queries") or []) if q]])[:5]
     yield _step("Ищу в регламентах…")
     fragments = tools.Fragments()
-    fragments.add(_search(queries, state))
+    found = _search(queries, state)
+    fragments.add(found)
+    for item in [i for i in found if i.kind == "clause"][:2]:
+        fragments.add(tools.get_neighbors(item.key, 1))
     fragments.add(tools.glossary_items(f"{message} {question}"))
     trace.append({"step": "поиск", "detail": f"запросов: {len(queries)}, фрагментов: {len(fragments)}"
                                               + (f", фильтр: {state.divisions[0]}" if len(state.divisions) == 1 else "")})
@@ -388,7 +391,7 @@ def _leaked_terms(statements: list[Statement], question: str, fragments, rules) 
     return problems
 
 
-SAFE_CAVEAT = ("Часть вопроса в регламентах не описана. Если нужен ответ и на неё, нажмите «Спросить службу качества».")
+SAFE_CAVEAT = "Если нужна информация сверх приведённых пунктов, нажмите «Спросить службу качества»."
 
 
 def _verify_extra() -> dict | None:
@@ -402,14 +405,39 @@ def _verify_extra() -> dict | None:
         return None
 
 
+# Оговорка — главный источник оставшихся выдумок: модель пишет «в регламенте этого нет», не заметив соседний пункт,
+# и советует обратиться к несуществующим документам или людям. Такие предложения убираются кодом.
+RE_CAVEAT_ABSENCE = re.compile(r"не\s+указан|не\s+описан|не\s+прописан|не\s+содерж|не\s+определ|не\s+оговорен|"
+                               r"не\s+предусмотрен|не\s+регламентир|не\s+установлен|не\s+уточня|не\s+раскрыва|"
+                               r"нет\s+(указаний|информаци|сведений|данных|конкретн|описани|норм)|отсутству|"
+                               r"(регламент\w*|пункт\w*)[^.]{0,40}(?<![а-яё])нет(?![а-яё])|"
+                               r"(?<![а-яё])нет(?![а-яё])[^.]{0,40}(регламент|пункт)", re.I)
+RE_CAVEAT_REFERRAL = re.compile(r"уточн|обрати|следует|рекоменду|советуем|у\s+руководител|в\s+соответствующ|"
+                                r"в\s+друг\w+\s+(регламент|документ)|внутренн\w+\s+(регламент|документ|процедур)", re.I)
+RE_CAVEAT_KEEP = re.compile(r"служб\w*\s+качества|закон|предположени|в\s+вопросе", re.I)
+NEUTRAL_CAVEAT = "Если нужна информация сверх приведённых пунктов, нажмите «Спросить службу качества»."
+
+
 def _clean_caveat(value) -> str:
-    """Оговорка без служебных слов: метки фрагментов и слово «фрагмент» сотруднику ничего не говорят."""
+    """Оговорка без служебных слов и без неподтверждаемых утверждений об отсутствии и непрошеных советов."""
     text = "" if value in (None, "null", "None") else str(value).strip()
     text = re.sub(r"\s*\(?\b[FfФ]\d+\b\)?", "", text)
     text = re.sub(r"(предоставленных|найденных|приведённых|приведенных|имеющихся|показанных)\s+фрагмент\w*",
                   "регламентах", text, flags=re.I)
     text = re.sub(r"фрагмент\w*", "регламентах", text, flags=re.I)
-    return re.sub(r"\s{2,}", " ", text).strip()
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    if not text:
+        return ""
+    kept, removed = [], False
+    for sentence in re.split(r"(?<=[.!?…])\s+", text):
+        risky = RE_CAVEAT_ABSENCE.search(sentence) or RE_CAVEAT_REFERRAL.search(sentence)
+        if risky and not RE_CAVEAT_KEEP.search(sentence):
+            removed = True
+            continue
+        kept.append(sentence)
+    if removed and NEUTRAL_CAVEAT not in kept:
+        kept.append(NEUTRAL_CAVEAT)
+    return " ".join(kept).strip()
 
 
 def _verify_meaning(question: str, statements: list[Statement], caveat: str, fragments, request_id: str,

@@ -93,6 +93,10 @@ def search(queries: list[str], division: str | None, k: int | None = None) -> li
     return [hit.item for hit in get_index().search(queries, division=division, k=k)]
 
 
+def get_neighbors(key: str, radius: int = 1) -> list[Item]:
+    return get_index().neighbors(key, radius=radius)
+
+
 def read_neighbors(key: str) -> list[Item]:
     return get_index().neighbors(key, radius=2)
 

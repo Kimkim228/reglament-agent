@@ -359,3 +359,15 @@ def test_refusal_kinds(indexed, monkeypatch):
     assert run("составь письмо заказчику")["text"] == loop.TASK_TEXT
     FakeLLM(monkeypatch, {"планирование": [{"action": "refuse", "refuse_kind": "personal"}]})
     assert run("сколько дней отпуска мне положено")["text"] == loop.PERSONAL_TEXT
+
+
+@pytest.mark.parametrize("caveat,kept", [
+    ("Сроков в регламентах нет. Уточняйте в соответствующем регламенте.", False),
+    ("Предположение из вопроса регламентом не подтверждается.", True),
+    ("Ответ применим только к проектам по госконтракту.", True),
+])
+def test_caveat_absence_and_referral_sentences_are_removed(caveat, kept):
+    cleaned = loop._clean_caveat(caveat)
+    assert (cleaned == caveat) is kept
+    if not kept:
+        assert cleaned == loop.NEUTRAL_CAVEAT
