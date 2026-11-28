@@ -91,6 +91,8 @@ def _check_rate(request: Request) -> None:
     limit = settings.chat_rate_per_minute
     if limit <= 0:
         return
+    if not request.headers.get("x-forwarded-for") and request.client and request.client.host in ("127.0.0.1", "::1"):
+        return  # служебные вызовы изнутри сервера (проверочные прогоны); внешние запросы идут через прокси
     now = time.monotonic()
     key = _client_ip(request)
     hits = [t for t in _rate_hits.get(key, []) if now - t < RATE_WINDOW_SECONDS]
