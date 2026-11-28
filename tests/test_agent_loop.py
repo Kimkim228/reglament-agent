@@ -455,3 +455,36 @@ def test_conflicting_clarification_brings_its_clause_into_search(indexed):
     faq = tools.get_item(f"FAQ:{faq_id}")
     found = loop._with_conflicting_clauses([faq])
     assert [i.key for i in found] == [f"FAQ:{faq_id}", "DBR:1.5"]
+
+
+@pytest.mark.parametrize("text", ["ладно, а какие регламенты вообще есть?", "А какие вообще есть регламенты?",
+                                  "какие регламенты у тебя есть"])
+def test_documents_list_phrasings(text):
+    assert loop.RE_LIST_DOCS.search(text)
+
+
+def test_repeated_question_does_not_open_second_ticket(indexed):
+    from app.agent import tools
+    first = tools.create_ticket("c1", "Сколько длится ретроспектива проекта в Технической дирекции?", "", "нет", "", "")
+    again = tools.create_ticket("c1", "Сколько длится ретроспектива проекта Технической дирекции", "", "нет", "", "")
+    other = tools.create_ticket("c1", "Кто согласует смету в Дирекции ИБ?", "", "нет", "", "")
+    assert again["id"] == first["id"] and again.get("duplicate")
+    assert other["id"] != first["id"]
+
+
+def test_numeric_reply_selects_clarification_option(indexed, monkeypatch):
+    from app.agent import memory
+    cid, state = memory.load(None)
+    state.question, state.awaiting_clarification, state.clarify_count = "За сколько заводить заявку на пресейл", True, 1
+    state.clarifications = [{"q": "О каком подразделении речь?", "a": ""}]
+    state.options = ["Техническая дирекция", "ДБРЦТ", "Не знаю"]
+    memory.save(cid, state)
+    fake = FakeLLM(monkeypatch, {
+        "планирование": [plan("За сколько до подачи предложения заказчику инициировать заявку на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [answer_citing("Заявку нужно завести не позже чем за 3 рабочих дня до подачи предложения.",
+                                "не менее чем за 3 рабочих дня до подачи предложения Заказчику")],
+        "проверка": [OK],
+    })
+    result = run("2", cid)
+    assert result["kind"] == "answer"
+    assert "ДБРЦТ" in fake.calls[0][2]

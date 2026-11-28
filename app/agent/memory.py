@@ -19,6 +19,7 @@ class State:
     clarify_count: int = 0                               # сколько уточнений уже задано по текущему вопросу
     clarifications: list[dict] = field(default_factory=list)  # [{"q": вопрос агента, "a": ответ сотрудника}]
     awaiting_clarification: bool = False
+    options: list[str] = field(default_factory=list)       # кнопки последнего уточнения: «2» = вторая кнопка
 
 
 def new_conversation_id() -> str:

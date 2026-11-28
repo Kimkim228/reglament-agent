@@ -52,6 +52,10 @@ def run(conversation_id: str | None, message: str, user_email: str = "") -> Iter
     request_id = "r_" + secrets.token_hex(6)
     message = (message or "").strip()
     conversation_id, state = memory.load(conversation_id, (user_email or "").strip())
+    # Ответ на уточнение номером варианта («2», «2.») — это текст соответствующей кнопки
+    number = re.fullmatch(r"\s*(\d)\s*[.)]?\s*", message)
+    if number and state.awaiting_clarification and 1 <= int(number.group(1)) <= len(state.options):
+        message = state.options[int(number.group(1)) - 1]
     email = (user_email or "").strip() or memory.user_email(conversation_id)
     history = memory.history(conversation_id)
     memory.add_message(conversation_id, "user", message)
@@ -549,10 +553,13 @@ def _clarify(state: State, text: str, options: list[str]) -> dict:
     state.clarify_count += 1
     state.awaiting_clarification = True
     state.clarifications.append({"q": text, "a": ""})
+    state.options = list(options)
     return _result("clarify", text, options=options)
 
 
 RE_LIST_DOCS = re.compile(r"как(ие|ой)\s+регламент\w*\s+(есть|существу|имеются|загружен|доступн|в\s+баз)|"
+                          r"как(ие|ой)\s+(вообще\s+|у\s+(тебя|вас)\s+)?(есть\s+)?регламент\w*"
+                          r"(\s+(вообще|у\s+(тебя|вас)|в\s+базе))*\s*(есть|существуют|имеются|загружены|доступны)?\s*\??\s*$|"
                           r"^\s*какие\s+(есть\s+)?регламенты\s*\??\s*$|список\s+регламент|какие\s+документы\s+(есть|загружен)|"
                           r"по\s+каким\s+регламентам", re.I)
 RE_ASKS_OBLIGATION = re.compile(r"(обязательн|обязан)\w*[^.!?]*\?|(должн\w*|нужно|надо|требуется)\s+ли(?![а-яё])", re.I)
