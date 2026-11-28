@@ -393,7 +393,9 @@ def conflict_caveat(fragments) -> str:
         meta = getattr(item, "meta", None) or {}
         if getattr(item, "kind", "") == "faq" and meta.get("conflict_note"):
             where = f" с пунктом {meta['related_label']}" if meta.get("related_label") else " с регламентом"
-            notes.append(f"Разъяснение службы качества №{item.clause_no} расходится{where}: {meta['conflict_note'].rstrip('.')}. "
+            note = meta["conflict_note"].strip().rstrip(".")
+            note = note[:1].lower() + note[1:]
+            notes.append(f"Разъяснение службы качества №{item.clause_no} расходится{where}: {note}. "
                          "Приоритет у утверждённого регламента, поэтому ответ дан по регламенту.")
     return " ".join(dict.fromkeys(notes))
 
