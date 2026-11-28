@@ -371,3 +371,35 @@ def test_caveat_absence_and_referral_sentences_are_removed(caveat, kept):
     assert (cleaned == caveat) is kept
     if not kept:
         assert cleaned == loop.NEUTRAL_CAVEAT
+
+
+def test_documents_list_is_answered_from_database(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {"планирование": [plan("Какие регламенты есть")]})
+    result = run("Какие регламенты есть в базе?")
+    assert result["kind"] == "answer" and "«Проектная деятельность ДБРЦТ»" in result["text"]
+
+
+def test_obligation_question_gets_honest_caveat(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Обязательно ли TPS валидирует спецификацию в Технической дирекции", ["Техническая дирекция"])],
+        "ответ": [answer_citing("TPS валидирует спецификацию по направлениям.",
+                                "TPS самостоятельно валидирует спецификацию по направлениям")],
+        "проверка": [OK],
+    })
+    result = run("Техническая дирекция: обязательно ли TPS проверяет спецификацию?")
+    assert result["kind"] == "answer" and result["caveat"].startswith(loop.NOT_MANDATORY_NOTE)
+
+
+def test_bare_division_after_answer_repeats_previous_question(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Срок инициации заявки на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [answer_citing("За 3 рабочих дня.", "не менее чем за 3 рабочих дня до подачи предложения Заказчику")],
+        "проверка": [OK],
+    })
+    first = run("срок заявки в ДБРЦТ?")
+    fake = FakeLLM(monkeypatch, {
+        "планирование": [{"action": "greet"}],  # модель сочла голое название подразделения приветствием
+        "ответ": [{"action": "escalate", "reason": "нет"}],
+    })
+    second = run("Техническая дирекция", conversation_id=first["conversation_id"])
+    assert second["kind"] != "refused" and "ответ" in fake.steps()

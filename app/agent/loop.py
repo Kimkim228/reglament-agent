@@ -16,7 +16,8 @@ from ..config import settings
 from ..glossary import load_glossary
 from ..llm import LLMError
 from ..textnorm import lemmas
-from ..verify import Source, Statement, check_statements, cited_divisions, foreign_numbers, foreign_terms
+from ..verify import (RE_MUST_IN_QUOTE, Source, Statement, check_statements, cited_divisions, foreign_numbers,
+                      foreign_terms)
 from . import memory, prompts, tools
 from .memory import State
 
@@ -139,6 +140,13 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
     dont_know = says_dont_know and (was_awaiting or plan.get("user_does_not_know_division") is True
                                     or bool(RE_ALL_DIVISIONS.search(message)))
     # Сообщение считается ответом на уточняющий вопрос, если в нём подразделение, «не знаю» или оно совсем короткое
+    bare_division = bool(in_text) and len(message.split()) <= 4 and bool(state.question)
+    if bare_division and not was_awaiting:
+        was_awaiting = True  # «Техническая дирекция» после ответа = тот же вопрос для другого подразделения
+        trace.append({"step": "подразделение", "detail": "сотрудник назвал подразделение — повторяю прошлый вопрос для него"})
+    # Короткое продолжение («а для ИБ?», «а если не успею?») — тот же вопрос с новым условием
+    followup = (not was_awaiting and bool(state.question) and
+                (len(message.split()) <= 6 or re.match(r"^\s*(а|и|но|ну)\s", message, re.I) is not None))
     is_reply = was_awaiting and (bool(named) or dont_know or len(message.split()) <= 3)
     if action in ("greet", "refuse") and not is_reply:
         state.awaiting_clarification = False
@@ -147,6 +155,10 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
                            else GREET_TEXT)
         kind = str(plan.get("refuse_kind") or "").lower()
         return _result("refused", TASK_TEXT if kind == "task" else PERSONAL_TEXT if kind == "personal" else REFUSE_TEXT)
+
+    if RE_LIST_DOCS.search(message):
+        trace.append({"step": "список регламентов", "detail": "ответ из перечня загруженных документов"})
+        return _documents_answer()
 
     # «Расшифруй РТЗ», «что такое ТКП» — ответ по официальному глоссарию заказчика, без лишних шагов
     glossary_answer = _glossary_answer(message)
@@ -177,7 +189,8 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
         trace.append({"step": "подразделение", "detail": f"из предыдущего вопроса диалога: {state.divisions[0]}"})
 
     # ---- Шаг 2. Инструмент «поиск»
-    original = [previous_question, fallback] if (was_awaiting and previous_question) else []
+    original = ([previous_question, fallback] if (was_awaiting and previous_question)
+                else [f"{previous_question} {message}"] if (followup and previous_question) else [])
     queries = _unique([question, *original, *[str(q) for q in (plan.get("queries") or []) if q]])[:5]
     yield _step("Ищу в регламентах…")
     fragments = tools.Fragments()
@@ -328,6 +341,10 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
                         return _escalate(conversation_id, state, question,
                                          "Ответ не прошёл проверку на соответствие регламентам.", email, trace)
 
+            if RE_ASKS_OBLIGATION.search(message) or RE_ASKS_OBLIGATION.search(question):
+                quotes = " ".join(src.quote for s in statements for src in s.sources)
+                if not RE_MUST_IN_QUOTE.search(quotes):
+                    out["caveat"] = f"{NOT_MANDATORY_NOTE} {_clean_caveat(out.get('caveat'))}".strip()
             return _answer(statements, out, state, dropped, fragments)
 
         if action == "escalate":
@@ -414,7 +431,7 @@ RE_CAVEAT_ABSENCE = re.compile(r"не\s+указан|не\s+описан|не\s+
                                r"(?<![а-яё])нет(?![а-яё])[^.]{0,40}(регламент|пункт)", re.I)
 RE_CAVEAT_REFERRAL = re.compile(r"уточн|обрати|следует|рекоменду|советуем|у\s+руководител|в\s+соответствующ|"
                                 r"в\s+друг\w+\s+(регламент|документ)|внутренн\w+\s+(регламент|документ|процедур)", re.I)
-RE_CAVEAT_KEEP = re.compile(r"служб\w*\s+качества|закон|предположени|в\s+вопросе", re.I)
+RE_CAVEAT_KEEP = re.compile(r"служб\w*\s+качества|закон|предположени|в\s+вопросе|не\s+названо\s+обязательным", re.I)
 NEUTRAL_CAVEAT = "Если нужна информация сверх приведённых пунктов, нажмите «Спросить службу качества»."
 
 
@@ -494,6 +511,21 @@ def _clarify(state: State, text: str, options: list[str]) -> dict:
     state.awaiting_clarification = True
     state.clarifications.append({"q": text, "a": ""})
     return _result("clarify", text, options=options)
+
+
+RE_LIST_DOCS = re.compile(r"как(ие|ой)\s+регламент\w*\s+(есть|существу|имеются|загружен|доступн|в\s+баз)|"
+                          r"^\s*какие\s+(есть\s+)?регламенты\s*\??\s*$|список\s+регламент|какие\s+документы\s+(есть|загружен)|"
+                          r"по\s+каким\s+регламентам", re.I)
+RE_ASKS_OBLIGATION = re.compile(r"(обязательн|обязан)\w*[^.!?]*\?|(должн\w*|нужно|надо|требуется)\s+ли(?![а-яё])", re.I)
+NOT_MANDATORY_NOTE = "В приведённых пунктах это не названо обязательным требованием."
+
+
+def _documents_answer() -> dict:
+    found = db.rows("SELECT d.title, d.division, COUNT(c.id) AS n FROM documents d LEFT JOIN chunks c ON c.doc_id = d.id"
+                    " GROUP BY d.id ORDER BY d.division, d.title")
+    lines = ["В базе помощника такие регламенты:"] + [f"— «{r['title']}» ({r['division']}, пунктов: {r['n']})" for r in found]
+    lines.append("Задайте вопрос по любому из них — отвечу со ссылкой на пункт. Других регламентов в базе нет.")
+    return _result("answer", "\n".join(lines))
 
 
 def history_has_answer(history: str) -> bool:
