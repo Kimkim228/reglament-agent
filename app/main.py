@@ -284,5 +284,14 @@ def robots() -> FileResponse:
     return FileResponse(path, media_type="text/plain")
 
 
+@app.middleware("http")
+async def no_stale_pages(request, call_next):
+    """Страницы, стили и скрипт всегда перепроверяются: после обновления стенда браузер не смешивает старое и новое."""
+    response = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-cache")
+    return response
+
+
 if WEB_DIR.exists():
     app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")

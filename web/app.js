@@ -794,7 +794,7 @@
     // Позицию прокрутки после перезагрузки выставляем сами: диалог восстанавливается с сервера.
     try { window.history.scrollRestoration = 'manual'; } catch (e) { /* не поддерживается */ }
 
-    loadInfo();
+    if ($('#kb-list')) loadInfo();  // блок «База знаний» убран из чата; функция остаётся для встраиваний
     autoGrow();
     restore().then(function () {
       setInterval(poll, POLL_MS);
@@ -1053,6 +1053,7 @@
         if (key === focusedKey) button.focus();
       });
       listEmptyEl.hidden = listEl.childNodes.length > 0;
+      if (!listEl.childNodes.length) listEmptyEl.textContent = 'Обращений пока нет.';
     }
 
     function emailNode(email) {
