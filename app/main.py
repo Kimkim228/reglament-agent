@@ -9,7 +9,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Iterator
 
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+import time
+
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -76,8 +78,34 @@ def _email(value: str) -> str:
 
 # --------------------------------------------------------------------------- чат
 
+RATE_WINDOW_SECONDS = 60
+_rate_hits: dict[str, list[float]] = {}
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")  # стенд за Caddy: настоящий адрес — первый в списке
+    return forwarded.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+
+
+def _check_rate(request: Request) -> None:
+    limit = settings.chat_rate_per_minute
+    if limit <= 0:
+        return
+    now = time.monotonic()
+    key = _client_ip(request)
+    hits = [t for t in _rate_hits.get(key, []) if now - t < RATE_WINDOW_SECONDS]
+    if len(hits) >= limit:
+        raise HTTPException(429, "Слишком много вопросов подряд — подождите минуту и спросите снова.")
+    hits.append(now)
+    _rate_hits[key] = hits
+    if len(_rate_hits) > 5000:  # память не растёт бесконечно
+        for k in [k for k, v in _rate_hits.items() if not v or now - v[-1] > RATE_WINDOW_SECONDS]:
+            _rate_hits.pop(k, None)
+
+
 @app.post("/api/chat")
-def chat(request: ChatRequest) -> StreamingResponse:
+def chat(request: ChatRequest, http: Request) -> StreamingResponse:
+    _check_rate(http)
     def stream() -> Iterator[bytes]:
         for event in agent.run(request.conversation_id, request.message, _email(request.user_email)):
             yield (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")

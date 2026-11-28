@@ -117,6 +117,7 @@ class Settings:
     # --- Доступ
     admin_password: str = field(default_factory=lambda: _env("ADMIN_PASSWORD"))
     demo_mail_enabled: bool = field(default_factory=lambda: _env_bool("DEMO_MAIL_ENABLED", True))
+    chat_rate_per_minute: int = field(default_factory=lambda: _env_int("CHAT_RATE_PER_MINUTE", 20))  # 0 — без ограничения
 
     @property
     def uploads_dir(self) -> Path:

@@ -153,6 +153,8 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
     if quoted:
         confirmed.update(planned)
     named = [d for d in planned if d in confirmed]
+    # Подразделение названо в ЭТОМ сообщении, а не повторено моделью из прошлой темы диалога
+    named_now = bool(in_text) or (quoted and bool(planned))
     if not named and (was_awaiting or in_text):
         named = in_text
     says_dont_know = bool(RE_DONT_KNOW.search(message)) or (len(in_text) < 2 and bool(RE_ALL_DIVISIONS.search(message)))
@@ -199,7 +201,7 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
 
     # Подразделение, названное в одном из прошлых вопросов диалога: применяем, но перепроверяем без фильтра,
     # если по нему ничего не нашлось
-    inherited = not was_awaiting and not named and len(state.divisions) == 1
+    inherited = not was_awaiting and not named_now and len(state.divisions) == 1
     if named:
         state.divisions, state.all_divisions = named, False
     elif dont_know and not state.divisions:
@@ -505,7 +507,8 @@ RE_CAVEAT_REFERRAL = re.compile(r"уточн|обрати|следует|рек�
                                 r"отдельн\w+\s+(документ|регламент|процедур|положени|приказ)", re.I)
 # Сокращения, после которых точка не конец предложения: «(п. 8.4)», «т. д.», «см. п. 3»
 RE_NOT_SENTENCE_END = re.compile(r"(?<![а-яёa-z])(пп|п|ст|см|т\.\s?д|т\.\s?п|т\.\s?е|т|др|прим|разд|гл|рис|табл)\.\s+", re.I)
-RE_CAVEAT_KEEP = re.compile(r"служб\w*\s+качества|закон|предположени|в\s+вопросе|не\s+названо\s+обязательным", re.I)
+RE_CAVEAT_KEEP = re.compile(r"служб\w*\s+качества|закон|предположени|в\s+вопросе|не\s+названо\s+обязательным|"
+                            r"в\s+найденных\s+пунктах", re.I)
 NEUTRAL_CAVEAT = "Если нужна информация сверх приведённых пунктов, нажмите «Спросить службу качества»."
 
 
@@ -636,6 +639,15 @@ def _answer(statements: list[Statement], out: dict, state: State, dropped: bool 
         conflict = conflict_caveat(fragments, statements)
         if conflict and conflict not in caveat:
             caveat = f"{conflict} {caveat}".strip()
+    expected = state.divisions if len(state.divisions) > 1 else (tools.rules().names if state.all_divisions else [])
+    covered = {s.division for s in statements if s.division}
+    missing = [d for d in expected if d not in covered]
+    if missing and covered:
+        names = ", ".join(missing)
+        caveat = (f"{caveat} По подразделению «{names}» в найденных пунктах регламентов ответа нет — "
+                  f"при необходимости нажмите «Спросить службу качества».").strip() if len(missing) == 1 else \
+                 (f"{caveat} По подразделениям {names} в найденных пунктах регламентов ответа нет — "
+                  f"при необходимости нажмите «Спросить службу качества».").strip()
     if dropped:
         caveat = f"{caveat} {DROPPED_NOTE}".strip()
     see_also = [str(s).strip() for s in (out.get("see_also") or []) if str(s).strip()][:4]

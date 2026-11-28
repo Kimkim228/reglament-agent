@@ -532,3 +532,39 @@ def test_demo_escalation_text_does_not_claim_sending(indexed, monkeypatch):
                           "ответ": [{"action": "escalate", "reason": "нет во фрагментах"}]})
     result = run("Сколько длится ретроспектива проекта?")
     assert "Я отправил" not in result["text"] and "Демо-почта" in result["text"]
+
+
+def test_comparison_names_division_without_answer(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Срок заявки на пресейл в ДБРЦТ и в Технической дирекции", ["ДБРЦТ", "Техническая дирекция"])],
+        "ответ": [answer_citing("В ДБРЦТ заявку заводят не позже чем за 3 рабочих дня до подачи предложения.",
+                                "не менее чем за 3 рабочих дня до подачи предложения Заказчику")],
+        "проверка": [OK],
+    })
+    result = run("Сравни срок заявки в ДБРЦТ и в Технической дирекции")
+    assert result["kind"] == "answer"
+    assert "Техническая дирекция" in result["caveat"] and "в найденных пунктах" in result["caveat"]
+
+
+def test_division_echoed_by_planner_is_still_rechecked(indexed, monkeypatch):
+    """Модель повторила подразделение из прошлой темы — но сотрудник его не называл: ответа нет — ищем по всем."""
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Срок инициации заявки на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [answer_citing("За 3 рабочих дня.", "не менее чем за 3 рабочих дня до подачи предложения Заказчику")],
+        "проверка": [OK],
+    })
+    first = run("срок заявки в ДБРЦТ?")
+
+    def second_answer(user_prompt: str) -> dict:
+        if "TPS самостоятельно валидирует" not in user_prompt:
+            return {"action": "escalate", "reason": "нет во фрагментах"}
+        return answer_citing("Спецификацию проверяет TPS.", "TPS самостоятельно валидирует спецификацию по направлениям")(user_prompt)
+
+    fake = FakeLLM(monkeypatch, {
+        "планирование": [plan("Кто валидирует спецификацию", ["ДБРЦТ"])],  # эхо прошлого подразделения
+        "ответ": [second_answer],
+        "проверка": [OK],
+    })
+    second = run("кто валидирует спецификацию?", conversation_id=first["conversation_id"])
+    assert fake.steps()[:3] == ["планирование", "ответ", "ответ"]
+    assert second["kind"] in ("answer", "clarify")

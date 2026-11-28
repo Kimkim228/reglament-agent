@@ -3,7 +3,13 @@
 # указывает на этот IP без покупки домена).
 {$SITE_ADDRESS} {
 	encode gzip
-	header X-Robots-Tag "noindex, nofollow"
+	header {
+		X-Robots-Tag "noindex, nofollow"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
 	reverse_proxy app:8000 {
 		# Ответ чата идёт потоком строк — отдаём их сразу, без буферизации
 		flush_interval -1

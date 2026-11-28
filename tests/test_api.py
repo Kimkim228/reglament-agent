@@ -104,3 +104,18 @@ def test_escalation_and_demo_reply_teach_the_agent(client, monkeypatch):
 def test_upload_requires_admin_password(client):
     response = client.post("/api/admin/upload", files={"file": ("x.docx", b"data")})
     assert response.status_code == 403
+
+
+def test_chat_rate_limit_per_ip(client, monkeypatch):
+    import dataclasses
+    from app import main
+    monkeypatch.setattr(main, "settings", dataclasses.replace(main.settings, chat_rate_per_minute=2))
+    main._rate_hits.clear()
+    headers = {"x-forwarded-for": "203.0.113.7"}
+    codes = [client.post("/api/chat", json={"conversation_id": None, "message": "123", "user_email": ""},
+                         headers=headers).status_code for _ in range(3)]
+    assert codes[2] == 429 and 429 not in codes[:2]
+    other = client.post("/api/chat", json={"conversation_id": None, "message": "123", "user_email": ""},
+                        headers={"x-forwarded-for": "203.0.113.8"})
+    assert other.status_code != 429
+    main._rate_hits.clear()
