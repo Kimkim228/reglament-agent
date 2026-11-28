@@ -108,7 +108,7 @@ class Settings:
     imap_user: str = field(default_factory=lambda: _env("IMAP_USER"))
     imap_password: str = field(default_factory=lambda: _env("IMAP_PASSWORD"))
     imap_folder: str = field(default_factory=lambda: _env("IMAP_FOLDER", "INBOX"))
-    imap_poll_seconds: int = field(default_factory=lambda: _env_int("IMAP_POLL_SECONDS", 10))
+    imap_poll_seconds: int = field(default_factory=lambda: _env_int("IMAP_POLL_SECONDS", 30))
 
     # --- Доступ
     admin_password: str = field(default_factory=lambda: _env("ADMIN_PASSWORD"))
