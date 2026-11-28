@@ -488,3 +488,22 @@ def test_numeric_reply_selects_clarification_option(indexed, monkeypatch):
     result = run("2", cid)
     assert result["kind"] == "answer"
     assert "ДБРЦТ" in fake.calls[0][2]
+
+
+def test_division_survives_escalation_after_widened_search(indexed, monkeypatch):
+    """«А если заказчик просит скидку?» уходит в службу качества — но подразделение диалога не теряется."""
+    from app.agent import memory
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Срок инициации заявки на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [answer_citing("За 3 рабочих дня.", "не менее чем за 3 рабочих дня до подачи предложения Заказчику")],
+        "проверка": [OK],
+    })
+    first = run("срок заявки в ДБРЦТ?")
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("Можно ли дать заказчику скидку")],
+        "ответ": [{"action": "escalate", "reason": "нет во фрагментах"}],
+    })
+    second = run("а если заказчик просит скидку?", conversation_id=first["conversation_id"])
+    assert second["kind"] == "escalated"
+    _, state = memory.load(first["conversation_id"])
+    assert state.divisions == ["ДБРЦТ"]

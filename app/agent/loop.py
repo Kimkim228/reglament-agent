@@ -61,8 +61,13 @@ def run(conversation_id: str | None, message: str, user_email: str = "") -> Iter
     memory.add_message(conversation_id, "user", message)
     trace: list[dict] = []
 
+    divisions_before = list(state.divisions)
     try:
         result = yield from _process(request_id, conversation_id, state, message, history, email, trace)
+        # Поиск по всем подразделениям (когда в прежнем ответа нет) не должен стирать подразделение диалога:
+        # если вопрос всё равно ушёл в службу качества, следующий вопрос снова идёт по прежнему подразделению
+        if result.get("kind") == "escalated" and divisions_before and not state.divisions and not state.all_divisions:
+            state.divisions = divisions_before
     except LLMError as error:
         log.warning("Ошибка модели: %s", error)
         result = _result("error", "Языковая модель сейчас недоступна. Попробуйте ещё раз через минуту или обратитесь "
