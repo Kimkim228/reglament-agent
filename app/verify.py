@@ -127,7 +127,7 @@ def check_statements(raw_statements: list, registry: dict, specific_divisions: s
             problems.append(f"Утверждение {number} не подтверждено ни одной проверенной цитатой.")
             continue
         quotes = " ".join(s.quote for s in sources)
-        rule = _unsupported(text, quotes)
+        rule = _unsupported(text, quotes) or _foreign_roles(text, " ".join(s.text for s in sources) + " " + quotes)
         if rule:
             problems.append(f"Утверждение {number}: {rule}")
             continue
@@ -198,3 +198,27 @@ def foreign_numbers(text: str, quotes: str) -> list[str]:
 
 def cited_divisions(statements: list[Statement]) -> list[str]:
     return list(dict.fromkeys(s.division for s in statements if s.division))
+
+
+# Слова из названий должностей: должность из чужого регламента («Руководитель отдела управления проектами
+# и технологической компетенцией» в ответе по Технической дирекции) — это выдумка, даже если пункт про то же
+ROLE_LEMMAS = {"координатор", "архитектор", "администратор", "директор", "технологический", "компетенция",
+               "аккаунт", "ресурс", "координация"}
+
+
+def _foreign_roles(text: str, sources_text: str) -> str:
+    """Замечание, если в утверждении есть слово из названия должности, которого нет в пункте и в расшифровке его сокращений."""
+    from .glossary import load_glossary
+    from .textnorm import lemmas
+
+    named = {w for w in lemmas(text) if w in ROLE_LEMMAS}
+    if not named:
+        return ""
+    known = set(lemmas(sources_text))
+    for term in load_glossary().matched(sources_text):  # «ПА» в пункте = «Пресейл-архитектор» в ответе
+        known.update(lemmas(f"{term.abbr} {term.full}"))
+    missing = sorted(w for w in named if w not in known)
+    if not missing:
+        return ""
+    return (f"в утверждении есть должность или роль ({', '.join(missing)}), которой нет в процитированном пункте. "
+            "Называй роль так, как она названа в пункте этого подразделения.")

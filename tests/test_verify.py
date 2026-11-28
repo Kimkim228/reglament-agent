@@ -151,3 +151,21 @@ def test_clarification_that_conflicts_with_regulation_is_rejected():
     check = check_statements([{"text": "Достаточно 1 рабочего дня.",
                                "sources": [{"id": "F9", "quote": "достаточно 1 рабочего дня"}]}], {"F9": faq}, DIVISIONS)
     assert not check.statements and "расходится с регламентом" in check.problems[0]
+
+
+def test_role_from_other_division_is_rejected():
+    text = "9.3. Руководитель отдела управления проектами проверяет выполнение условий и назначает РП."
+    check = check_statements(
+        [{"text": "РП назначает Руководитель отдела управления проектами и технологической компетенцией.",
+          "sources": [{"id": "F5", "quote": "Руководитель отдела управления проектами проверяет выполнение условий"}]}],
+        {"F5": FakeItem("TD:9.3", text, "Техническая дирекция")}, DIVISIONS)
+    assert not check.statements and "должность" in check.problems[0]
+
+
+def test_role_expanded_from_glossary_is_allowed():
+    text = "5.1. ПА обязан принять заявку в работу в течение 1 рабочего дня с момента назначения."
+    check = check_statements(
+        [{"text": "Пресейл-архитектор принимает заявку в работу в течение 1 рабочего дня.",
+          "sources": [{"id": "F6", "quote": "ПА обязан принять заявку в работу в течение 1 рабочего дня"}]}],
+        {"F6": FakeItem("IBP:5.1", text, "Дирекция ИБ")}, DIVISIONS)
+    assert check.statements and not check.problems

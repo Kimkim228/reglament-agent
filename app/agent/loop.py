@@ -135,9 +135,12 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
     # Опечатки и английский («тех дирекцыя», «Tech Directorate») код не узнает сам: тогда модель обязана
     # привести дословные слова сотрудника, и они должны действительно быть в сообщении
     quote = re.sub(r"\s+", " ", str(plan.get("division_quote") or "")).strip().strip("«»\"'").lower()
-    if len(quote) >= 2 and quote in re.sub(r"\s+", " ", message).lower():
+    quoted = len(quote) >= 2 and quote in re.sub(r"\s+", " ", message).lower()
+    if quoted:
         confirmed.update(planned)
     named = [d for d in planned if d in confirmed]
+    # Подразделение названо в ЭТОМ сообщении (словами или опечаткой с цитатой), а не просто повторено моделью из диалога
+    named_now = bool(in_text) or (quoted and bool(planned))
     if not named and (was_awaiting or in_text):
         named = in_text
     says_dont_know = bool(RE_DONT_KNOW.search(message)) or (len(in_text) < 2 and bool(RE_ALL_DIVISIONS.search(message)))
@@ -184,7 +187,7 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
 
     # Подразделение, названное в одном из прошлых вопросов диалога: применяем, но перепроверяем без фильтра,
     # если по нему ничего не нашлось
-    inherited = not was_awaiting and not named and len(state.divisions) == 1
+    inherited = not was_awaiting and not named_now and len(state.divisions) == 1
     if named:
         state.divisions, state.all_divisions = named, False
     elif dont_know and not state.divisions:
@@ -194,7 +197,7 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
 
     # ---- Шаг 2. Инструмент «поиск»
     original = ([previous_question, fallback] if (was_awaiting and previous_question)
-                else [f"{previous_question} {message}"] if (followup and previous_question) else [])
+                else [message, f"{previous_question} {message}"] if (followup and previous_question) else [])
     queries = _unique([question, *original, *[str(q) for q in (plan.get("queries") or []) if q]])[:5]
     yield _step("Ищу в регламентах…")
     fragments = tools.Fragments()
@@ -404,8 +407,24 @@ def conflict_caveat(fragments) -> str:
     return " ".join(dict.fromkeys(notes))
 
 
+# Название подразделения в запросе при включённом фильтре только мешает: поиск по словам находит пункты, где это
+# название упомянуто, и вытесняет пункт по сути вопроса («срок сметы в Дирекции ИБ» → не п. 11.1, а п. 2.1)
+RE_DIVISION_WORDS = re.compile(
+    r"(?<![а-яёa-z])(в\s+|для\s+|по\s+)?(подразделени\w*\s+)?(техническ\w*\s+дирекц\w*|тех\.?\s*дирекц\w*|"
+    r"техдирекц\w*|дбрцт|дбр|дирекц\w*\s+(по\s+)?(иб|информационн\w*\s+безопасност\w*)|диб|уиб)(?![а-яёa-z])", re.I)
+
+
+def _without_division(query: str) -> str:
+    cleaned = RE_DIVISION_WORDS.sub(" ", query)
+    cleaned = re.sub(r"\(\s*\)", " ", cleaned)
+    cleaned = re.sub(r"\s+([?,.])", lambda m: m.group(1), re.sub(r"\s{2,}", " ", cleaned)).strip()
+    return cleaned if len(cleaned.split()) >= 2 else query
+
+
 def _search_raw(queries: list[str], state: State) -> list:
     k = settings.search_top_k
+    if state.divisions or state.all_divisions:
+        queries = _unique([_without_division(q) for q in queries])
     if len(state.divisions) == 1:
         return tools.search(queries, state.divisions[0], k)
     # Комплексный проект или «не знаю подразделение»: фрагменты добираются по каждому подразделению отдельно,
