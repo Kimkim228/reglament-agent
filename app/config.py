@@ -93,7 +93,11 @@ class Settings:
     verify_extra_body: str = field(default_factory=lambda: _env("VERIFY_EXTRA_BODY"))
 
     # --- Почта
-    mail_mode: str = field(default_factory=lambda: _env("MAIL_MODE", "demo").lower())  # smtp | demo
+    mail_mode: str = field(default_factory=lambda: _env("MAIL_MODE", "demo").lower())  # smtp | http | demo
+    # Отправка через HTTP API почтового сервиса (порт 443) — когда хостер закрыл SMTP-порты
+    mail_http_provider: str = field(default_factory=lambda: _env("MAIL_HTTP_PROVIDER", "brevo").lower())  # brevo | unisender
+    mail_http_api_key: str = field(default_factory=lambda: _env("MAIL_HTTP_API_KEY"))
+    mail_http_url: str = field(default_factory=lambda: _env("MAIL_HTTP_URL"))  # необязательно: свой адрес API
     quality_email: str = field(default_factory=lambda: _env("QUALITY_EMAIL", "quality@example.test"))
     quality_senders: list[str] = field(default_factory=lambda: _env_list("QUALITY_SENDERS"))
     bot_email: str = field(default_factory=lambda: _env("BOT_EMAIL", "reglament-bot@example.test"))
@@ -140,6 +144,15 @@ class Settings:
     @property
     def smtp_configured(self) -> bool:
         return bool(self.smtp_host and self.smtp_user and self.smtp_password)
+
+    @property
+    def http_mail_configured(self) -> bool:
+        return bool(self.mail_http_api_key and self.mail_http_provider in ("brevo", "unisender"))
+
+    @property
+    def mail_sends(self) -> bool:
+        """Письма действительно уходят (а не только записываются для страницы «Демо-почта»)."""
+        return (self.mail_mode == "smtp" and self.smtp_configured) or (self.mail_mode == "http" and self.http_mail_configured)
 
 
 settings = Settings()

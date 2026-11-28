@@ -519,3 +519,54 @@ def test_no_email_without_employee_address(env):
     sent = outbound.send_escalation(ticket_id)
     ingest_reply(QUALITY, "Re: вопрос", "Да.", message_id="<e3@mail>", in_reply_to=sent["message_id"])
     assert db.row("SELECT COUNT(*) AS n FROM emails WHERE direction = 'out'")["n"] == 1  # только письмо в службу качества
+
+
+class FakeResponse:
+    def __init__(self, status, data):
+        self.status_code, self._data = status, data
+        self.headers = {"content-type": "application/json"}
+        self.text = str(data)
+
+    def json(self):
+        return self._data
+
+
+def test_send_escalation_via_brevo_http(env, monkeypatch):
+    calls = []
+
+    def fake_post(url, json, timeout, headers):
+        calls.append((url, json, headers))
+        return FakeResponse(201, {"messageId": "<real-id@smtp-relay.brevo.com>"})
+
+    monkeypatch.setattr(outbound, "settings", dataclasses.replace(
+        env.settings, mail_mode="http", mail_http_provider="brevo", mail_http_api_key="key-123", mail_http_url=""))
+    monkeypatch.setattr(outbound.httpx, "post", fake_post)
+    ticket_id = make_ticket()
+    result = outbound.send_escalation(ticket_id)
+    url, payload, headers = calls[0]
+    assert url == "https://api.brevo.com/v3/smtp/email" and headers["api-key"] == "key-123"
+    assert payload["sender"]["email"] == BOT and payload["to"] == [{"email": QUALITY}] and payload["cc"] == [{"email": USER}]
+    assert payload["replyTo"] == {"email": BOT} and QUESTION in payload["textContent"]
+    assert f"#{ticket_id}]" in payload["subject"]
+    assert result["delivery"] == "http" and result["message_id"] == "<real-id@smtp-relay.brevo.com>"
+    assert ticket_row(ticket_id)["message_id"] == "<real-id@smtp-relay.brevo.com>"  # ответ «всем» найдёт обращение
+
+
+def test_send_escalation_via_unisender_http_and_failure(env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(outbound, "settings", dataclasses.replace(
+        env.settings, mail_mode="http", mail_http_provider="unisender", mail_http_api_key="key-9", mail_http_url=""))
+    monkeypatch.setattr(outbound.httpx, "post",
+                        lambda url, json, timeout, headers: calls.append((url, json, headers)) or
+                        FakeResponse(200, {"status": "success", "job_id": "j1"}))
+    result = outbound.send_escalation(make_ticket())
+    url, payload, headers = calls[0]
+    assert url.startswith("https://goapi.unisender.ru/") and headers["X-API-KEY"] == "key-9"
+    message = payload["message"]
+    assert {r["email"] for r in message["recipients"]} == {QUALITY, USER} and message["from_email"] == BOT
+    assert result["delivery"] == "http"
+
+    monkeypatch.setattr(outbound.httpx, "post",
+                        lambda url, json, timeout, headers: FakeResponse(400, {"status": "error", "message": "bad key"}))
+    failed = outbound.send_escalation(make_ticket())
+    assert failed["delivery"].startswith("error:Unisender Go 400")

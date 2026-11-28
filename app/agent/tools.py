@@ -145,7 +145,7 @@ def create_ticket(conversation_id: str, question: str, context: str, reason: str
     # Публичный стенд не должен превращаться в рассылку: сверх часового лимита обращение сохраняется без письма
     hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
     recent = (db.row("SELECT COUNT(*) AS n FROM tickets WHERE created_at >= ?", (hour_ago,)) or {"n": 0})["n"]
-    if settings.mail_mode == "smtp" and settings.max_tickets_per_hour and recent > settings.max_tickets_per_hour:
+    if settings.mail_mode in ("smtp", "http") and settings.max_tickets_per_hour and recent > settings.max_tickets_per_hour:
         log.warning("Обращение %s сохранено без письма: превышен лимит %d писем в час", ticket_id, settings.max_tickets_per_hour)
         return {"id": ticket_id, "quality_email": settings.quality_email, "cc": user_email,
                 "delivery": "error:превышен лимит писем в час"}

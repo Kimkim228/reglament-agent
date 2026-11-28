@@ -677,7 +677,7 @@ def _escalate(conversation_id: str, state: State, question: str, reason: str, em
     state.escalated_message = _normalized((last_user or {}).get("content", ""))
     state.escalated_ticket = int(ticket["id"])
     trace.append({"step": "эскалация", "detail": f"обращение №{ticket['id']}: {reason}"})
-    sent = str(ticket.get("delivery", "")) == "smtp"
+    sent = str(ticket.get("delivery", "")) in ("smtp", "http")
     by_request = reason == "по запросу сотрудника"
     opening = ("Передаю ваш вопрос в службу качества, как вы просили." if by_request else
                "В регламентах я не нашёл однозначного ответа на этот вопрос, поэтому не буду гадать.")

@@ -427,7 +427,7 @@
       if (delivery.indexOf('error') === 0) {
         nodes.push(el('div', { class: 'note note--danger', text: 'Письмо не удалось отправить, обращение сохранено. ' + delivery.replace(/^error:?\s*/, '') }));
       }
-      if (!ticket.cc && delivery === 'smtp') {
+      if (!ticket.cc && (delivery === 'smtp' || delivery === 'http')) {
         nodes.push(el('p', { class: 'bubble__hint', text: 'Чтобы получать копии писем, укажите свою почту вверху страницы.' }));
       }
       if (demo) {
@@ -1070,6 +1070,7 @@
       if (delivery.indexOf('error') === 0) foot.push(badge('Ошибка отправки: ' + delivery.replace(/^error:?\s*/, ''), 'badge--danger'));
       else if (delivery === 'demo') foot.push(badge(incoming ? 'Написано в демо-почте' : 'Демо: письмо не уходило наружу'));
       else if (delivery === 'smtp') foot.push(badge('Отправлено по SMTP'));
+      else if (delivery === 'http') foot.push(badge('Отправлено через почтовый сервис'));
       else if (delivery === 'imap') foot.push(badge('Получено по IMAP'));
       var outcome = EMAIL_OUTCOMES[email.outcome];
       if (incoming && outcome) foot.push(badge(outcome[0], outcome[1]));
