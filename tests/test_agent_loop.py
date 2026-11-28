@@ -365,12 +365,22 @@ def test_refusal_kinds(indexed, monkeypatch):
     ("Сроков в регламентах нет. Уточняйте в соответствующем регламенте.", False),
     ("Предположение из вопроса регламентом не подтверждается.", True),
     ("Ответ применим только к проектам по госконтракту.", True),
+    ("Регламент не описывает конкретно процедуру корректировки РТЗ.", False),
+    ("Регламент не указывает точный момент привлечения субподрядчика.", False),
+    ("Детали этих вариантов не раскрыты в регламентах.", False),
+    ("Эти вопросы регулируются другими разделами.", False),
+    ("Сроки не указаны (п. 8.4) и запрет на работу без договора (п. 8.3).", False),
 ])
 def test_caveat_absence_and_referral_sentences_are_removed(caveat, kept):
     cleaned = loop._clean_caveat(caveat)
     assert (cleaned == caveat) is kept
     if not kept:
         assert cleaned == loop.NEUTRAL_CAVEAT
+
+
+def test_caveat_is_not_split_after_clause_abbreviation():
+    cleaned = loop._clean_caveat("Срок не указан (см. п. 8.4) для ДБРЦТ. Ответ применим к ДБРЦТ.")
+    assert "8.4)" not in cleaned and cleaned.startswith("Ответ применим к ДБРЦТ.")
 
 
 def test_documents_list_is_answered_from_database(indexed, monkeypatch):

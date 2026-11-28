@@ -104,6 +104,14 @@ def test_example_turned_into_obligation_is_rejected():
     assert not check.statements and "обязательн" in check.problems[0]
 
 
+def test_deadline_norm_may_be_phrased_as_obligation():
+    text = "— списания фактического времени – все члены проектной команды – по пятницам, еженедельно, до 14:00 мск;"
+    check = check_statements([{"text": "Фактическое время должны быть списано всеми членами команды по пятницам до 14:00 мск.",
+                               "sources": [{"id": "F3", "quote": text}]}],
+                             {"F3": FakeItem("DBR:15.3", text, "ДБРЦТ")}, DIVISIONS)
+    assert check.statements and not check.problems
+
+
 def test_absence_claim_belongs_to_caveat():
     check = _one("В регламенте не указаны сроки рассмотрения заявки.",
                  "не менее чем за 3 рабочих дня до подачи предложения Заказчику")
