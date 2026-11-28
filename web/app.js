@@ -103,6 +103,24 @@
   var local = storage('localStorage');
   var session = storage('sessionStorage');
 
+  // Случайный идентификатор браузера. По нему «Демо-почта» даёт ответить только на свои обращения,
+  // а разъяснение, данное с неё, видно только в этом браузере.
+  var KEY_VISITOR = 'ra_visitor_id';
+  var VISITOR_RE = /^v_[0-9a-f]{16,40}$/;
+  var memoryVisitor = '';
+  function visitorId() {
+    var value = local.get(KEY_VISITOR) || session.get(KEY_VISITOR) || memoryVisitor;
+    if (VISITOR_RE.test(value)) return value;
+    var bytes = new Uint8Array(12);
+    if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
+    else for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    value = 'v_' + Array.prototype.map.call(bytes, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+    memoryVisitor = value;
+    local.set(KEY_VISITOR, value);
+    session.set(KEY_VISITOR, value);
+    return value;
+  }
+
   function HttpError(status, message) { this.name = 'HttpError'; this.status = status; this.message = message; }
   HttpError.prototype = Object.create(Error.prototype);
 
@@ -124,7 +142,8 @@
 
   function apiJson(path, options) {
     options = options || {};
-    var init = { method: options.method || 'GET', headers: { 'Accept': 'application/json' }, signal: options.signal };
+    var init = { method: options.method || 'GET', headers: { 'Accept': 'application/json', 'X-Visitor-Id': visitorId() },
+                 signal: options.signal };
     if (options.json !== undefined) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(options.json);
@@ -596,7 +615,7 @@
 
       fetch(API + 'chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Accept': 'application/x-ndjson' },
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/x-ndjson', 'X-Visitor-Id': visitorId() },
         body: JSON.stringify(body),
         signal: controller.signal
       }).then(function (response) {
@@ -1104,6 +1123,10 @@
         if (ticket.created_at) meta.appendChild(el('span', { text: 'создано ' + fmtDate(ticket.created_at) }));
         if (ticket.answered_at) meta.appendChild(el('span', { text: 'отвечено ' + fmtDate(ticket.answered_at) }));
         headEl.appendChild(meta);
+        if (ticket.status !== 'answered' && ticket.mine === false) {
+          headEl.appendChild(el('p', { class: 'empty', text: 'Это обращение создано в другом браузере, поэтому ответить на него здесь нельзя. '
+            + 'Задайте вопрос в чате этого браузера — ваше обращение появится в списке, и на него можно будет ответить.' }));
+        }
       } else {
         headEl.appendChild(el('h2', { text: 'Письма без обращения' }));
       }
@@ -1111,7 +1134,7 @@
       emails.forEach(function (email) { emailsEl.appendChild(emailNode(email)); });
       if (!emails.length) emailsEl.appendChild(el('p', { class: 'empty', text: 'В этой переписке пока нет писем.' }));
 
-      var open = !!ticket && ticket.status !== 'answered';
+      var open = !!ticket && ticket.status !== 'answered' && ticket.mine !== false;
       replyForm.hidden = !open;
       // Сразу после отправки ответа показываем итог отправки, а не дублирующую его пометку «закрыто».
       closedEl.hidden = !(ticket && ticket.status === 'answered') || !outcomeEl.hidden;
@@ -1122,7 +1145,7 @@
       state.emails = arr(data.emails);
       var keys = threadKeys();
       if (keys.indexOf(state.selected) < 0) {
-        var firstOpen = state.tickets.filter(function (t) { return t.status !== 'answered'; })[0];
+        var firstOpen = state.tickets.filter(function (t) { return t.status !== 'answered' && t.mine !== false; })[0];
         var next = firstOpen ? String(firstOpen.id) : (keys[0] || '');
         state.drafts[state.selected] = replyBody.value;
         state.selected = next;

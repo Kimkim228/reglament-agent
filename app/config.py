@@ -64,6 +64,10 @@ class Settings:
     # Защита публичного стенда: суточный предел токенов (0 — без предела) и число писем в час
     daily_token_limit: int = field(default_factory=lambda: _env_int("LLM_DAILY_TOKEN_LIMIT", 5_000_000))
     max_tickets_per_hour: int = field(default_factory=lambda: _env_int("MAX_TICKETS_PER_HOUR", 30))
+    # Пределы на одного посетителя (по IP), чтобы один человек не выбрал общие пределы за всех (0 — без предела)
+    tickets_per_client_hour: int = field(default_factory=lambda: _env_int("TICKETS_PER_CLIENT_HOUR", 10))
+    emails_per_client_day: int = field(default_factory=lambda: _env_int("EMAILS_PER_CLIENT_DAY", 5))
+    chat_per_client_day: int = field(default_factory=lambda: _env_int("CHAT_PER_CLIENT_DAY", 300))
     llm_extra_body: str = field(default_factory=lambda: _env("LLM_EXTRA_BODY"))
     # Цена официального провайдера модели за 1 млн токенов — для расчёта стоимости запроса
     price_in: float = field(default_factory=lambda: _env_float("LLM_PRICE_IN_PER_1M", 0.0))

@@ -46,12 +46,13 @@ PERSONAL_TEXT = ("Вопросы о личных выплатах, отпуск�
 
 # --------------------------------------------------------------------------- публичный интерфейс
 
-def run(conversation_id: str | None, message: str, user_email: str = "") -> Iterator[dict]:
+def run(conversation_id: str | None, message: str, user_email: str = "", visitor: str = "",
+        client: str = "") -> Iterator[dict]:
     """Обрабатывает сообщение сотрудника. Отдаёт события шагов и последним — результат (см. docs/CONTRACTS.md)."""
     started = time.monotonic()
     request_id = "r_" + secrets.token_hex(6)
     message = (message or "").strip()
-    conversation_id, state = memory.load(conversation_id, (user_email or "").strip())
+    conversation_id, state = memory.load(conversation_id, (user_email or "").strip(), visitor, client)
     # Ответ на уточнение номером варианта («2», «2.») — это текст соответствующей кнопки
     number = re.fullmatch(r"\s*(\d)\s*[.)]?\s*", message)
     if number and state.awaiting_clarification and 1 <= int(number.group(1)) <= len(state.options):
@@ -89,11 +90,12 @@ def run(conversation_id: str | None, message: str, user_email: str = "") -> Iter
     yield _finish(result, request_id, conversation_id, state, message, trace, started)
 
 
-def escalate(conversation_id: str, user_email: str = "", reason: str = "по запросу сотрудника") -> dict:
+def escalate(conversation_id: str, user_email: str = "", reason: str = "по запросу сотрудника", visitor: str = "",
+             client: str = "") -> dict:
     """Эскалация последнего вопроса по кнопке «Спросить службу качества»."""
     started = time.monotonic()
     request_id = "r_" + secrets.token_hex(6)
-    conversation_id, state = memory.load(conversation_id, (user_email or "").strip())
+    conversation_id, state = memory.load(conversation_id, (user_email or "").strip(), visitor, client)
     email = (user_email or "").strip() or memory.user_email(conversation_id)
     question = state.question
     if not question:
@@ -471,7 +473,7 @@ def _search_raw(queries: list[str], state: State) -> list:
     if state.divisions or state.all_divisions:
         queries = _unique([_without_division(q) for q in queries])
     if len(state.divisions) == 1:
-        return tools.search(queries, state.divisions[0], k)
+        return tools.search(queries, state.divisions[0], k, state.visitor)
     # Комплексный проект или «не знаю подразделение»: фрагменты добираются по каждому подразделению отдельно,
     # чтобы норма каждого гарантированно попала к модели
     targets = state.divisions if len(state.divisions) > 1 else (tools.rules().names if state.all_divisions else [])
@@ -479,9 +481,9 @@ def _search_raw(queries: list[str], state: State) -> list:
         per_division = max(5, k // 2)
         found = []
         for division in targets:
-            found.extend(tools.search(queries, division, per_division))
+            found.extend(tools.search(queries, division, per_division, state.visitor))
         return found
-    return tools.search(queries, None, k)
+    return tools.search(queries, None, k, state.visitor)
 
 
 def _leaked_terms(statements: list[Statement], question: str, fragments, rules) -> dict[int, str]:
@@ -712,7 +714,7 @@ def _answer(statements: list[Statement], out: dict, state: State, dropped: bool 
 def _escalate(conversation_id: str, state: State, question: str, reason: str, email: str, trace: list[dict]) -> dict:
     context = "\n".join(f"Уточнение помощника: {c['q']}\nОтвет сотрудника: {c['a'] or '—'}" for c in state.clarifications)
     division = state.divisions[0] if len(state.divisions) == 1 else ""
-    ticket = tools.create_ticket(conversation_id, question, context, reason, division, email)
+    ticket = tools.create_ticket(conversation_id, question, context, reason, division, email, client=state.client)
     state.awaiting_clarification = False
     last_user = db.row("SELECT content FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1",
                        (conversation_id,))
@@ -735,6 +737,12 @@ def _escalate(conversation_id: str, state: State, question: str, reason: str, em
                  "не отправлено, а показано на странице «Демо-почта». Ответ появится в этом чате — "
                  "даже если вы закроете страницу и вернётесь позже.")
     text = f"{opening}{where} Обращение №{ticket['id']}."
+    if str(ticket.get("delivery", "")).startswith("limit"):
+        log.warning("Письмо по обращению №%s не отправлено: %s", ticket["id"], ticket["delivery"])
+        trace.append({"step": "эскалация", "detail": "письмо не отправлено: предел писем"})
+        demo = " Его можно открыть на странице «Демо-почта»." if settings.demo_mail_enabled else ""
+        text = (f"{opening} Обращение №{ticket['id']} сохранено, но письмо сейчас не отправлено: за последний час "
+                f"с этого стенда ушло слишком много писем.{demo} Можно написать и напрямую: {ticket['quality_email']}.")
     if str(ticket.get("delivery", "")).startswith("error"):
         log.error("Письмо по обращению №%s не отправлено: %s", ticket["id"], ticket["delivery"])
         trace.append({"step": "эскалация", "detail": "письмо не отправлено"})

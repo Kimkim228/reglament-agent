@@ -104,8 +104,10 @@ def _user_message(ticket: dict, answer: str, conflict: str) -> str:
     return "\n\n".join(parts)
 
 
-def learn_from_reply(ticket: dict, reply_text: str, author: str, recipients: str = "") -> dict:
+def learn_from_reply(ticket: dict, reply_text: str, author: str, recipients: str = "", visitor: str = "") -> dict:
     """Разбирает ответ службы качества и, если это ответ по существу, сохраняет его как разъяснение.
+
+    visitor — ответ дан с «Демо-почты»: разъяснение видно только этому браузеру, остальным — нет.
 
     Возвращает {"outcome": "learned" | "interim", "faq_id": int | None, "answer": str, "conflict_note": str}.
     """
@@ -152,8 +154,9 @@ def learn_from_reply(ticket: dict, reply_text: str, author: str, recipients: str
         conn.execute("UPDATE faq SET active = 0 WHERE ticket_id = ? AND active = 1", (ticket["id"],))
         faq_id = conn.execute(
             "INSERT INTO faq (question, answer, division, related_chunk_id, conflict_note, author, ticket_id,"
-            " active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
-            (question, answer, division, related.key if related else None, conflict, author, ticket["id"], now),
+            " active, visitor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+            (question, answer, division, related.key if related else None, conflict, author, ticket["id"],
+             visitor, now),
         ).lastrowid
         payload["faq_id"] = faq_id
         conn.execute(

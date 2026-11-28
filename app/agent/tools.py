@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
@@ -90,8 +92,8 @@ def glossary_block(items: list[Item]) -> str:
     return "\n".join(lines) if lines else "(сокращений нет)"
 
 
-def search(queries: list[str], division: str | None, k: int | None = None) -> list[Item]:
-    return [hit.item for hit in get_index().search(queries, division=division, k=k)]
+def search(queries: list[str], division: str | None, k: int | None = None, visitor: str = "") -> list[Item]:
+    return [hit.item for hit in get_index().search(queries, division=division, k=k, visitor=visitor)]
 
 
 def get_item(key: str) -> Item | None:
@@ -131,8 +133,35 @@ def _open_duplicate(conversation_id: str, question: str, division: str = "") -> 
     return None
 
 
-def create_ticket(conversation_id: str, question: str, context: str, reason: str, division: str, user_email: str) -> dict:
-    """Инструмент «эскалация»: создаёт обращение и отправляет письмо в службу качества."""
+_client_mail: dict[str, list[float]] = {}
+_client_mail_lock = threading.Lock()
+
+
+def _client_over_limit(client: str) -> bool:
+    """Посетитель уже отправил TICKETS_PER_CLIENT_HOUR писем за час. Иначе засчитывает ещё одно письмо."""
+    limit = settings.tickets_per_client_hour
+    if not client or limit <= 0:
+        return False
+    now = time.monotonic()
+    with _client_mail_lock:
+        hits = [t for t in _client_mail.get(client, []) if now - t < 3600]
+        if len(hits) >= limit:
+            _client_mail[client] = hits
+            return True
+        hits.append(now)
+        _client_mail[client] = hits
+        if len(_client_mail) > 5000:
+            for key in [k for k, v in _client_mail.items() if not v or now - v[-1] > 3600]:
+                _client_mail.pop(key, None)
+    return False
+
+
+def create_ticket(conversation_id: str, question: str, context: str, reason: str, division: str, user_email: str,
+                  client: str = "") -> dict:
+    """Инструмент «эскалация»: создаёт обращение и отправляет письмо в службу качества.
+
+    client — обезличенный ключ посетителя: один посетитель не может выбрать часовой предел писем за всех.
+    """
     existing = _open_duplicate(conversation_id, question, division)
     if existing:
         return {"id": existing["id"], "quality_email": settings.quality_email, "cc": existing["user_email"],
@@ -148,7 +177,12 @@ def create_ticket(conversation_id: str, question: str, context: str, reason: str
     if settings.mail_mode in ("smtp", "http") and settings.max_tickets_per_hour and recent > settings.max_tickets_per_hour:
         log.warning("Обращение %s сохранено без письма: превышен лимит %d писем в час", ticket_id, settings.max_tickets_per_hour)
         return {"id": ticket_id, "quality_email": settings.quality_email, "cc": user_email,
-                "delivery": "error:превышен лимит писем в час"}
+                "delivery": "limit:превышен общий предел писем в час"}
+    if settings.mail_mode in ("smtp", "http") and _client_over_limit(client):
+        log.warning("Обращение %s сохранено без письма: посетитель превысил предел %d писем в час",
+                    ticket_id, settings.tickets_per_client_hour)
+        return {"id": ticket_id, "quality_email": settings.quality_email, "cc": user_email,
+                "delivery": "limit:превышен предел писем в час с одного адреса"}
     delivery = "demo"
     try:
         from ..mail.outbound import send_escalation

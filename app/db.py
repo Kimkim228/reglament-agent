@@ -46,12 +46,14 @@ CREATE TABLE IF NOT EXISTS faq (
     author TEXT NOT NULL DEFAULT '',
     ticket_id INTEGER,
     active INTEGER NOT NULL DEFAULT 1,
+    visitor TEXT NOT NULL DEFAULT '',  -- '' — для всех; иначе ответ с «Демо-почты», виден только этому браузеру
     created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     user_email TEXT NOT NULL DEFAULT '',
+    visitor TEXT NOT NULL DEFAULT '',  -- случайный идентификатор браузера (localStorage), не IP
     state TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -140,6 +142,12 @@ CREATE TABLE IF NOT EXISTS embeddings (
 );
 """
 
+# Столбцы, добавленные после первого выпуска: в базе действующего стенда их нужно дописать
+MIGRATIONS = (
+    ("faq", "visitor", "TEXT NOT NULL DEFAULT ''"),
+    ("conversations", "visitor", "TEXT NOT NULL DEFAULT ''"),
+)
+
 _local = threading.local()
 _init_lock = threading.Lock()
 _initialized: set[str] = set()
@@ -166,6 +174,9 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     with _init_lock:
         if key not in _initialized:
             conn.executescript(SCHEMA)
+            for table, column, kind in MIGRATIONS:
+                if column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
             conn.commit()
             _initialized.add(key)
     return conn

@@ -75,20 +75,31 @@ def test_escalation_and_demo_reply_teach_the_agent(client, monkeypatch):
     import app.mail.learner as learner
     monkeypatch.setattr(learner, "chat_json", broken)
 
+    mine = {"X-Visitor-Id": "v_" + "a1" * 12}
+    stranger = {"X-Visitor-Id": "v_" + "b2" * 12}
     first = [json.loads(line) for line in
-             client.post("/api/chat", json={"message": "Можно ли привлекать самозанятых?", "user_email": "user@example.test"}
-                         ).text.splitlines() if line][-1]
-    escalated = client.post("/api/escalate", json={"conversation_id": first["conversation_id"]}).json()
+             client.post("/api/chat", json={"message": "Можно ли привлекать самозанятых?", "user_email": "user@example.test"},
+                         headers=mine).text.splitlines() if line][-1]
+    escalated = client.post("/api/escalate", json={"conversation_id": first["conversation_id"]}, headers=mine).json()
     assert escalated["kind"] == "escalated" and escalated["ticket"]["cc"] == "user@example.test"
     ticket_id = escalated["ticket"]["id"]
 
-    mail = client.get("/api/demo-mail").json()
+    mail = client.get("/api/demo-mail", headers=mine).json()
     outgoing = [e for e in mail["emails"] if e["ticket_id"] == ticket_id and e["direction"] == "out"]
     assert outgoing and "user@example.test" in outgoing[0]["cc_addr"]
     assert f"#{ticket_id}]" in outgoing[0]["subject"]
+    assert [t for t in mail["tickets"] if t["id"] == ticket_id][0]["mine"] is True
 
-    reply = client.post("/api/demo-mail/reply",
-                        json={"ticket_id": ticket_id, "body": "Нет, самозанятых привлекать нельзя: только юридические лица."}).json()
+    # Другой браузер видит обращение со скрытым адресом и ответить за службу качества не может
+    seen = client.get("/api/demo-mail", headers=stranger).json()
+    assert [t for t in seen["tickets"] if t["id"] == ticket_id][0] == {
+        **[t for t in mail["tickets"] if t["id"] == ticket_id][0], "user_email": "u***@example.test", "mine": False}
+    assert all("user@example.test" not in json.dumps(e, ensure_ascii=False) for e in seen["emails"])
+    body = {"ticket_id": ticket_id, "body": "Нет, самозанятых привлекать нельзя: только юридические лица."}
+    assert client.post("/api/demo-mail/reply", json=body, headers=stranger).status_code == 403
+    assert client.post("/api/demo-mail/reply", json=body).status_code == 403
+
+    reply = client.post("/api/demo-mail/reply", json=body, headers=mine).json()
     assert reply["outcome"] == "learned" and reply["faq_id"]
 
     ticket = db.row("SELECT status FROM tickets WHERE id = ?", (ticket_id,))
@@ -97,8 +108,60 @@ def test_escalation_and_demo_reply_teach_the_agent(client, monkeypatch):
     assert updates[-1]["kind"] == "quality_reply"
 
     from app.retrieval import get_index
-    hits = get_index().search(["можно ли привлекать самозанятых"], division=None, k=5)
-    assert any(h.item.kind == "faq" for h in hits)  # разъяснение сразу находится поиском
+    hits = get_index().search(["можно ли привлекать самозанятых"], division=None, k=5, visitor=mine["X-Visitor-Id"])
+    assert any(h.item.kind == "faq" for h in hits)  # разъяснение сразу находится поиском — в этом браузере
+    others = get_index().search(["можно ли привлекать самозанятых"], division=None, k=5, visitor=stranger["X-Visitor-Id"])
+    assert not any(h.item.kind == "faq" for h in others)  # остальным ответ с демо-почты не виден
+    assert not any(h.item.kind == "faq" for h in get_index().search(["можно ли привлекать самозанятых"], k=5))
+
+    # Новый диалог в том же браузере видит разъяснение: повторный вопрос в сценарии проверки работает
+    _, state = loop.memory.load(None, visitor=mine["X-Visitor-Id"])
+    assert any(getattr(i, "kind", "") == "faq" for i in loop._search(["можно ли привлекать самозанятых"], state))
+
+
+def test_client_limits_keep_service_working(client, monkeypatch):
+    """Один посетитель не выбирает общие пределы: лишние адреса почты отбрасываются, вопросы за сутки ограничены."""
+    import dataclasses
+    from app import main
+    monkeypatch.setattr(main, "settings", dataclasses.replace(main.settings, emails_per_client_day=2,
+                                                              chat_per_client_day=3, chat_rate_per_minute=0))
+    main._client_emails.clear()
+    main._day_hits.clear()
+
+    class Fake:
+        def __init__(self, ip):
+            self.headers = {"x-forwarded-for": ip}
+            self.client = None
+
+    one, two = Fake("203.0.113.9"), Fake("203.0.113.10")
+    assert main._email_for(one, "a@example.test") == "a@example.test"
+    assert main._email_for(one, "b@example.test") == "b@example.test"
+    assert main._email_for(one, "c@example.test") == ""          # третий чужой адрес — без копии
+    assert main._email_for(one, "a@example.test") == "a@example.test"  # свой адрес по-прежнему работает
+    assert main._email_for(two, "c@example.test") == "c@example.test"  # у другого посетителя свой счёт
+
+    codes = [client.post("/api/chat", json={"message": "123"}, headers={"x-forwarded-for": "203.0.113.11"}).status_code
+             for _ in range(4)]
+    assert codes[3] == 429 and 429 not in codes[:3]
+    main._client_emails.clear()
+    main._day_hits.clear()
+
+
+def test_ticket_mail_limit_per_client(monkeypatch, client):
+    import dataclasses
+    from app.agent import tools
+    monkeypatch.setattr(tools, "settings", dataclasses.replace(tools.settings, mail_mode="smtp", tickets_per_client_hour=1))
+    sent = []
+    import app.mail.outbound as outbound
+    monkeypatch.setattr(outbound, "send_escalation", lambda ticket_id: sent.append(ticket_id) or {"delivery": "smtp"})
+    tools._client_mail.clear()
+    first = tools.create_ticket("c_lim1", "Первый вопрос про смету", "", "нет", "", "", client="k1")
+    second = tools.create_ticket("c_lim2", "Второй вопрос про приёмку", "", "нет", "", "", client="k1")
+    other = tools.create_ticket("c_lim3", "Третий вопрос про подрядчиков", "", "нет", "", "", client="k2")
+    assert first["delivery"] == "smtp" and other["delivery"] == "smtp"
+    assert second["delivery"].startswith("limit:") and db.row("SELECT 1 AS x FROM tickets WHERE id = ?", (second["id"],))
+    assert sent == [first["id"], other["id"]]
+    tools._client_mail.clear()
 
 
 def test_upload_requires_admin_password(client):

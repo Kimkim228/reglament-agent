@@ -1,9 +1,11 @@
 """HTTP API и раздача веб-интерфейса. Описание контрактов — docs/CONTRACTS.md."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+import secrets
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -87,11 +89,75 @@ def _client_ip(request: Request) -> str:
     return forwarded.split(",")[0].strip() or (request.client.host if request.client else "unknown")
 
 
+RE_VISITOR = re.compile(r"^v_[0-9a-f]{16,40}$")
+_CLIENT_SALT = secrets.token_hex(16)  # ключ посетителя нельзя связать с IP: соль живёт только в памяти процесса
+_day_hits: dict[str, tuple[str, int]] = {}
+_client_emails: dict[str, dict[str, float]] = {}
+EMAIL_WINDOW_SECONDS = 24 * 3600
+
+
+def _visitor(request: Request) -> str:
+    """Случайный идентификатор браузера из localStorage (заголовок X-Visitor-Id). Нигде не показывается."""
+    value = (request.headers.get("x-visitor-id") or "").strip().lower()
+    return value if RE_VISITOR.match(value) else ""
+
+
+def _is_internal(request: Request) -> bool:
+    return (not request.headers.get("x-forwarded-for") and request.client is not None
+            and request.client.host in ("127.0.0.1", "::1"))
+
+
+def _client_key(request: Request) -> str:
+    """Обезличенный ключ посетителя для пределов. Для служебных вызовов изнутри сервера — пусто (без пределов)."""
+    if _is_internal(request):
+        return ""
+    return hashlib.sha256((_CLIENT_SALT + _client_ip(request)).encode()).hexdigest()[:16]
+
+
+def _email_for(request: Request, value: str) -> str:
+    """Адрес «Ваша почта». С одного адреса посетителя — не больше EMAILS_PER_CLIENT_DAY разных адресов в сутки:
+    стенд не должен рассылать письма на чужие адреса. Сверх предела вопрос обрабатывается, но без копии на почту."""
+    email = _email(value)
+    limit, client = settings.emails_per_client_day, _client_key(request)
+    if not email or limit <= 0 or not client:
+        return email
+    now = time.monotonic()
+    used = {e: t for e, t in _client_emails.get(client, {}).items() if now - t < EMAIL_WINDOW_SECONDS}
+    key = email.lower()
+    if key not in used and len(used) >= limit:
+        log.warning("Посетитель превысил предел %d адресов почты в сутки — адрес не используется", limit)
+        _client_emails[client] = used
+        return ""
+    used[key] = now
+    _client_emails[client] = used
+    if len(_client_emails) > 5000:
+        for k in [k for k, v in _client_emails.items() if not v or now - max(v.values()) > EMAIL_WINDOW_SECONDS]:
+            _client_emails.pop(k, None)
+    return email
+
+
+def _check_daily(request: Request) -> None:
+    """Не больше CHAT_PER_CLIENT_DAY вопросов в сутки с одного адреса: суточный предел токенов общий для всех."""
+    limit, client = settings.chat_per_client_day, _client_key(request)
+    if limit <= 0 or not client:
+        return
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    seen_day, count = _day_hits.get(client, (day, 0))
+    if seen_day != day:
+        count = 0
+    if count >= limit:
+        raise HTTPException(429, "На сегодня с вашего адреса задано слишком много вопросов. Попробуйте завтра.")
+    _day_hits[client] = (day, count + 1)
+    if len(_day_hits) > 20000:
+        for k in [k for k, v in _day_hits.items() if v[0] != day]:
+            _day_hits.pop(k, None)
+
+
 def _check_rate(request: Request) -> None:
     limit = settings.chat_rate_per_minute
     if limit <= 0:
         return
-    if not request.headers.get("x-forwarded-for") and request.client and request.client.host in ("127.0.0.1", "::1"):
+    if _is_internal(request):
         return  # служебные вызовы изнутри сервера (проверочные прогоны); внешние запросы идут через прокси
     now = time.monotonic()
     key = _client_ip(request)
@@ -108,8 +174,11 @@ def _check_rate(request: Request) -> None:
 @app.post("/api/chat")
 def chat(request: ChatRequest, http: Request) -> StreamingResponse:
     _check_rate(http)
+    _check_daily(http)
+    email, visitor, client = _email_for(http, request.user_email), _visitor(http), _client_key(http)
+
     def stream() -> Iterator[bytes]:
-        for event in agent.run(request.conversation_id, request.message, _email(request.user_email)):
+        for event in agent.run(request.conversation_id, request.message, email, visitor=visitor, client=client):
             yield (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
 
     return StreamingResponse(stream(), media_type="application/x-ndjson",
@@ -117,10 +186,12 @@ def chat(request: ChatRequest, http: Request) -> StreamingResponse:
 
 
 @app.post("/api/escalate")
-def escalate(request: EscalateRequest) -> dict:
+def escalate(request: EscalateRequest, http: Request) -> dict:
     if not db.row("SELECT 1 AS x FROM conversations WHERE id = ?", (request.conversation_id,)):
         raise HTTPException(404, "Диалог не найден")
-    return agent.escalate(request.conversation_id, _email(request.user_email))
+    _check_rate(http)
+    return agent.escalate(request.conversation_id, _email_for(http, request.user_email),
+                          visitor=_visitor(http), client=_client_key(http))
 
 
 @app.get("/api/conversations/{conversation_id}/updates")
@@ -234,28 +305,75 @@ def analytics() -> dict:
 
 # --------------------------------------------------------------------------- демо-почта
 
+RE_ANY_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+
+def _mask_emails(text: str) -> str:
+    """Чужие адреса на публичной странице скрываются: «ivan.petrov@mail.ru» → «i***@mail.ru». Адреса бота и
+    службы качества остаются: они и так указаны в описании стенда."""
+    public = settings.allowed_quality_senders | {settings.bot_email.lower()}
+
+    def hide(match: re.Match) -> str:
+        address = match.group(0)
+        if address.lower() in public:
+            return address
+        local, _, domain = address.partition("@")
+        return f"{local[:1]}***@{domain}"
+
+    return RE_ANY_EMAIL.sub(hide, text or "")
+
+
+def _ticket_owners(ticket_ids: list[int]) -> dict[int, str]:
+    """{обращение: браузер, в котором начат диалог}."""
+    if not ticket_ids:
+        return {}
+    marks = ",".join("?" * len(ticket_ids))
+    return {r["id"]: r["visitor"] or "" for r in db.rows(
+        f"SELECT t.id, c.visitor FROM tickets t LEFT JOIN conversations c ON c.id = t.conversation_id"
+        f" WHERE t.id IN ({marks})", ticket_ids)}
+
+
 @app.get("/api/demo-mail")
-def demo_mail() -> dict:
+def demo_mail(http: Request) -> dict:
+    """Имитация почтового клиента службы качества. Обращения из этого браузера показываются полностью, и на них
+    можно ответить; чужие — только для просмотра, со скрытыми адресами сотрудников."""
     if not settings.demo_mail_enabled:
         return {"enabled": False, "quality_email": settings.quality_email, "emails": [], "tickets": []}
-    return {
-        "enabled": True,
-        "quality_email": settings.quality_email,
-        "emails": db.rows("SELECT id, ticket_id, direction, from_addr, to_addr, cc_addr, subject, body, delivery, outcome,"
-                          " created_at FROM emails WHERE ticket_id IS NOT NULL ORDER BY id DESC LIMIT 200"),
-        "tickets": db.rows("SELECT id, question, status, user_email, created_at, answered_at FROM tickets"
-                           " ORDER BY id DESC LIMIT 100"),
-    }
+    visitor = _visitor(http)
+    emails = db.rows("SELECT id, ticket_id, direction, from_addr, to_addr, cc_addr, subject, body, delivery, outcome,"
+                     " created_at FROM emails WHERE ticket_id IS NOT NULL ORDER BY id DESC LIMIT 200")
+    tickets = db.rows("SELECT id, question, status, user_email, created_at, answered_at FROM tickets"
+                      " ORDER BY id DESC LIMIT 100")
+    owners = _ticket_owners(sorted({t["id"] for t in tickets} | {e["ticket_id"] for e in emails}))
+    mine = {tid for tid, owner in owners.items() if visitor and owner == visitor}
+    for ticket in tickets:
+        ticket["mine"] = ticket["id"] in mine
+        if not ticket["mine"]:
+            ticket["user_email"] = _mask_emails(ticket["user_email"])
+    for item in emails:
+        if item["ticket_id"] not in mine:
+            for key in ("from_addr", "to_addr", "cc_addr", "subject", "body"):
+                item[key] = _mask_emails(item[key])
+    return {"enabled": True, "quality_email": settings.quality_email, "emails": emails, "tickets": tickets}
 
 
 @app.post("/api/demo-mail/reply")
-def demo_mail_reply(reply: DemoReply) -> dict:
-    """Имитация ответа из почтового клиента: письмо проходит тот же обработчик, что и пришедшее по IMAP."""
+def demo_mail_reply(reply: DemoReply, http: Request) -> dict:
+    """Имитация ответа из почтового клиента: письмо проходит тот же обработчик, что и пришедшее по IMAP.
+
+    Ответить можно только на обращение, созданное в этом же браузере, и разъяснение видно только этому браузеру:
+    посетитель публичного стенда не может ни ответить за службу качества на чужой вопрос, ни подменить ответы бота
+    для остальных. Ответы настоящей службы качества по почте видны всем, как и раньше.
+    """
     if not settings.demo_mail_enabled:
         raise HTTPException(403, "Демо-почта отключена")
     ticket = db.row("SELECT * FROM tickets WHERE id = ?", (reply.ticket_id,))
     if not ticket:
         raise HTTPException(404, "Обращение не найдено")
+    visitor = _visitor(http)
+    if not visitor or _ticket_owners([ticket["id"]]).get(ticket["id"]) != visitor:
+        raise HTTPException(403, "На демо-почте можно ответить только на обращение, созданное в этом браузере. "
+                                 "Задайте вопрос в чате этого браузера — обращение появится здесь.")
     if ticket["status"] != "open":
         raise HTTPException(409, "По этому обращению ответ уже получен")
     from .mail.inbound import ingest_reply
@@ -267,6 +385,7 @@ def demo_mail_reply(reply: DemoReply) -> dict:
         body=reply.body,
         in_reply_to=ticket["message_id"],
         delivery="demo",
+        visitor=visitor,
     )
     conflict = ""
     if outcome.get("faq_id"):

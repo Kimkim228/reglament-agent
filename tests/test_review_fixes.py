@@ -284,6 +284,9 @@ def test_demo_mail_lists_only_emails_of_tickets(client, iso):
 def test_demo_reply_conflict_on_answered_ticket_and_404_on_unknown(client, iso):
     """/api/demo-mail/reply: на уже отвеченное обращение — 409, на несуществующее — 404."""
     ticket = make_ticket()
+    visitor = "v_" + "c3" * 12
+    db.execute("UPDATE conversations SET visitor = ? WHERE id = ?", (visitor, ticket["conversation_id"]))
+    client.headers["X-Visitor-Id"] = visitor  # ответить на демо-почте можно только из браузера, где создано обращение
     payload = {"ticket_id": ticket["id"], "body": "Нет, самозанятых привлекать нельзя."}
 
     # Промежуточное письмо обращение не закрывает — следующий ответ принимается

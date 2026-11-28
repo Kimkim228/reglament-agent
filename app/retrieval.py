@@ -212,15 +212,19 @@ class SearchIndex:
 
     # ------------------------------------------------------------------ поиск
 
-    def search(self, queries: list[str], division: str | None = None, k: int | None = None) -> list[Hit]:
-        """Поиск по нескольким формулировкам. division — фильтр по подразделению (None = все)."""
+    def search(self, queries: list[str], division: str | None = None, k: int | None = None,
+               visitor: str = "") -> list[Hit]:
+        """Поиск по нескольким формулировкам. division — фильтр по подразделению (None = все).
+
+        visitor — браузер сотрудника: разъяснения, данные с «Демо-почты», видны только тому браузеру, откуда их дали.
+        """
         k = k or settings.search_top_k
         with self._lock:
             items, bm25, vectors = self.items, self.bm25, self.vectors
         if not items or bm25 is None:
             return []
         glossary = load_glossary()
-        mask = np.array([self._allowed(i, division) for i in items], dtype=bool)
+        mask = np.array([self._allowed(i, division) and self._visible(i, visitor) for i in items], dtype=bool)
         if not mask.any():
             return []
         fused = np.zeros(len(items), dtype=np.float64)
@@ -250,6 +254,11 @@ class SearchIndex:
             if scores[n] < 0 or (positive_only and scores[n] <= 0):
                 break
             fused[n] += 1.0 / (RRF_K + rank + 1)
+
+    @staticmethod
+    def _visible(item: Item, visitor: str) -> bool:
+        owner = (item.meta or {}).get("visitor", "") if item.kind == "faq" else ""
+        return not owner or owner == visitor
 
     def _allowed(self, item: Item, division: str | None) -> bool:
         if not division:
@@ -312,7 +321,7 @@ def _load_items() -> list[Item]:
             parent_lead="", text=f"Вопрос: {r['question']}\nОтвет службы качества: {r['answer']}",
             meta={
                 "date": r["created_at"][:10], "author": r["author"], "conflict_note": r["conflict_note"],
-                "related_chunk_id": r["related_chunk_id"] or "",
+                "related_chunk_id": r["related_chunk_id"] or "", "visitor": r["visitor"] or "",
                 "related_label": f"«{related['title']}», п. {related['clause_no']}" if related else "",
             },
         ))

@@ -22,33 +22,50 @@ class State:
     options: list[str] = field(default_factory=list)       # кнопки последнего уточнения: «2» = вторая кнопка
     escalated_message: str = ""                            # сообщение сотрудника, по которому открыто обращение
     escalated_ticket: int = 0
+    # Не сохраняются в состоянии, задаются на каждый запрос
+    visitor: str = ""                                      # браузер, в котором начат диалог (conversations.visitor)
+    client: str = ""                                       # обезличенный ключ посетителя для пределов писем
+
+
+TRANSIENT = ("visitor", "client")
 
 
 def new_conversation_id() -> str:
     return "c_" + secrets.token_hex(8)
 
 
-def load(conversation_id: str | None, user_email: str = "") -> tuple[str, State]:
+def load(conversation_id: str | None, user_email: str = "", visitor: str = "", client: str = "") -> tuple[str, State]:
+    """Состояние диалога. visitor закрепляется за диалогом при первом запросе и потом не меняется."""
     if conversation_id:
-        found = db.row("SELECT state FROM conversations WHERE id = ?", (conversation_id,))
+        found = db.row("SELECT state, visitor FROM conversations WHERE id = ?", (conversation_id,))
         if found:
             if user_email:
                 db.execute("UPDATE conversations SET user_email = ? WHERE id = ?", (user_email, conversation_id))
+            owner = found["visitor"] or ""
+            if not owner and visitor:
+                db.execute("UPDATE conversations SET visitor = ? WHERE id = ? AND visitor = ''", (visitor, conversation_id))
+                owner = visitor
             data = db.loads(found["state"], {}) or {}
-            known = {k: v for k, v in data.items() if k in State.__dataclass_fields__}
-            return conversation_id, State(**known)
+            known = {k: v for k, v in data.items() if k in State.__dataclass_fields__ and k not in TRANSIENT}
+            return conversation_id, State(**known, visitor=owner, client=client)
     conversation_id = conversation_id or new_conversation_id()
     stamp = db.now()
     db.execute(
-        "INSERT OR IGNORE INTO conversations (id, user_email, state, created_at, updated_at) VALUES (?,?,?,?,?)",
-        (conversation_id, user_email, "{}", stamp, stamp),
+        "INSERT OR IGNORE INTO conversations (id, user_email, visitor, state, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+        (conversation_id, user_email, visitor, "{}", stamp, stamp),
     )
-    return conversation_id, State()
+    return conversation_id, State(visitor=visitor, client=client)
+
+
+def visitor_of(conversation_id: str) -> str:
+    found = db.row("SELECT visitor FROM conversations WHERE id = ?", (conversation_id,))
+    return (found or {}).get("visitor", "") or ""
 
 
 def save(conversation_id: str, state: State) -> None:
+    data = {k: v for k, v in asdict(state).items() if k not in TRANSIENT}
     db.execute("UPDATE conversations SET state = ?, updated_at = ? WHERE id = ?",
-               (db.dumps(asdict(state)), db.now(), conversation_id))
+               (db.dumps(data), db.now(), conversation_id))
 
 
 def user_email(conversation_id: str) -> str:
