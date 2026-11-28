@@ -140,3 +140,14 @@ def test_assumptions_from_question_are_detected():
                          "понесенные затраты (командировочные расходы)", "смета проекта", set()) == []
     assert foreign_numbers("Передача без Акта (КС-2) запрещена", "Передача без подписанного Акта запрещена") == ["2"]
     assert foreign_numbers("не позднее 2 рабочих дней", "в срок не позднее 2 рабочих дней") == []
+
+
+def test_clarification_that_conflicts_with_regulation_is_rejected():
+    from types import SimpleNamespace
+    text = "Вопрос: срок заявки?\nОтвет службы качества: достаточно 1 рабочего дня."
+    faq = SimpleNamespace(key="FAQ:1", text=text, division="ДБРЦТ", kind="faq", label="Разъяснение службы качества №1",
+                          doc_title="Разъяснения службы качества", clause_no="1",
+                          meta={"conflict_note": "в п. 1.5 — не менее 3 рабочих дней"})
+    check = check_statements([{"text": "Достаточно 1 рабочего дня.",
+                               "sources": [{"id": "F9", "quote": "достаточно 1 рабочего дня"}]}], {"F9": faq}, DIVISIONS)
+    assert not check.statements and "расходится с регламентом" in check.problems[0]

@@ -60,7 +60,8 @@ def _render(alias: str, item: Item) -> str:
             head += f" | подразделение: {item.division}"
         body = item.text
         if meta.get("conflict_note"):
-            body += f"\nВнимание: отмечено расхождение с регламентом — {meta['conflict_note']}"
+            body += (f"\nВНИМАНИЕ: это разъяснение расходится с регламентом — {meta['conflict_note']}. "
+                     "Регламент главнее: не используй это разъяснение как источник, отвечай по пункту регламента.")
         return f"{head}\n{body}"
     head = (f"[{alias}] «{item.doc_title}» | подразделение: {item.division} | "
             f"раздел {item.section_no}. {item.section_title} | п. {item.clause_no}")
@@ -91,6 +92,10 @@ def glossary_block(items: list[Item]) -> str:
 
 def search(queries: list[str], division: str | None, k: int | None = None) -> list[Item]:
     return [hit.item for hit in get_index().search(queries, division=division, k=k)]
+
+
+def get_item(key: str) -> Item | None:
+    return get_index().get(key)
 
 
 def get_neighbors(key: str, radius: int = 1) -> list[Item]:

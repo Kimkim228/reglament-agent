@@ -108,6 +108,13 @@ def check_statements(raw_statements: list, registry: dict, specific_divisions: s
             if item is None:
                 problems.append(f"Утверждение {number}: источник {alias or '(не указан)'} не входит в показанные фрагменты.")
                 continue
+            if item.kind == "faq" and (getattr(item, "meta", None) or {}).get("conflict_note"):
+                # Регламент главнее разъяснения: разъяснение, расходящееся с пунктом, источником ответа не бывает
+                problems.append(
+                    f"Утверждение {number}: разъяснение {alias} расходится с регламентом и не может быть источником. "
+                    "Отвечай по пункту регламента, а расхождение укажи в caveat."
+                )
+                continue
             if not quote_in_text(quote, item.text):
                 problems.append(
                     f"Утверждение {number}: цитата не найдена дословно во фрагменте {alias}. "

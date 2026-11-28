@@ -413,3 +413,45 @@ def test_bare_division_after_answer_repeats_previous_question(indexed, monkeypat
     })
     second = run("Техническая дирекция", conversation_id=first["conversation_id"])
     assert second["kind"] != "refused" and "ответ" in fake.steps()
+
+
+def _conflicting_faq():
+    from app.retrieval import get_index
+    with db.tx() as conn:
+        faq_id = conn.execute(
+            "INSERT INTO faq (question, answer, division, related_chunk_id, conflict_note, author, ticket_id, active,"
+            " created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, ?)",
+            ("За сколько до подачи предложения заказчику заводить заявку на пресейл в ДБРЦТ?",
+             "Заявку на пресейл в ДБРЦТ достаточно завести за 1 рабочий день до подачи предложения.", "ДБРЦТ",
+             "DBR:1.5", "в п. 1.5 срок — не менее 3 рабочих дней", "quality@example.com", db.now()),
+        ).lastrowid
+    get_index().rebuild()
+    return faq_id
+
+
+def test_conflicting_clarification_is_never_a_source(indexed, monkeypatch):
+    """Регламент главнее службы качества: разъяснение, противоречащее пункту, не цитируется, конфликт подсвечивается."""
+    faq_id = _conflicting_faq()
+    FakeLLM(monkeypatch, {
+        "планирование": [plan("За сколько до подачи предложения заказчику заводить заявку на пресейл в ДБРЦТ", ["ДБРЦТ"])],
+        "ответ": [
+            answer_citing("Заявку достаточно завести за 1 рабочий день.",
+                          "Заявку на пресейл в ДБРЦТ достаточно завести за 1 рабочий день до подачи предложения."),
+            answer_citing("Заявку нужно завести не позже чем за 3 рабочих дня до подачи предложения.",
+                          "не менее чем за 3 рабочих дня до подачи предложения Заказчику"),
+        ],
+        "проверка": [OK],
+    })
+    result = run("за сколько заводить заявку в ДБРЦТ?")
+    assert result["kind"] == "answer"
+    assert [s["sources"][0]["key"] for s in result["statements"]] == ["DBR:1.5"]
+    assert f"Разъяснение службы качества №{faq_id} расходится" in result["caveat"]
+    assert "Приоритет у утверждённого регламента" in result["caveat"]
+
+
+def test_conflicting_clarification_brings_its_clause_into_search(indexed):
+    faq_id = _conflicting_faq()
+    from app.agent import tools
+    faq = tools.get_item(f"FAQ:{faq_id}")
+    found = loop._with_conflicting_clauses([faq])
+    assert [i.key for i in found] == [f"FAQ:{faq_id}", "DBR:1.5"]

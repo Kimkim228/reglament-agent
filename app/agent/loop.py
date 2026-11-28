@@ -368,6 +368,37 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
 # --------------------------------------------------------------------------- шаги и инструменты
 
 def _search(queries: list[str], state: State) -> list:
+    return _with_conflicting_clauses(_search_raw(queries, state))
+
+
+def _with_conflicting_clauses(found: list) -> list:
+    """К разъяснению, которое расходится с регламентом, добавляется сам пункт регламента: ответ строится по нему."""
+    extra = []
+    keys = {getattr(i, "key", "") for i in found}
+    for item in found:
+        meta = getattr(item, "meta", None) or {}
+        related = meta.get("related_chunk_id") or ""
+        if getattr(item, "kind", "") == "faq" and meta.get("conflict_note") and related and related not in keys:
+            clause = tools.get_item(related)
+            if clause is not None:
+                extra.append(clause)
+                keys.add(related)
+    return found + extra
+
+
+def conflict_caveat(fragments) -> str:
+    """Пометка о расхождении разъяснения службы качества с регламентом, если такое разъяснение было среди найденного."""
+    notes = []
+    for item in fragments.by_alias.values():
+        meta = getattr(item, "meta", None) or {}
+        if getattr(item, "kind", "") == "faq" and meta.get("conflict_note"):
+            where = f" с пунктом {meta['related_label']}" if meta.get("related_label") else " с регламентом"
+            notes.append(f"Разъяснение службы качества №{item.clause_no} расходится{where}: {meta['conflict_note'].rstrip('.')}. "
+                         "Приоритет у утверждённого регламента, поэтому ответ дан по регламенту.")
+    return " ".join(dict.fromkeys(notes))
+
+
+def _search_raw(queries: list[str], state: State) -> list:
     k = settings.search_top_k
     if len(state.divisions) == 1:
         return tools.search(queries, state.divisions[0], k)
@@ -560,6 +591,10 @@ DROPPED_NOTE = ("Часть ответа не удалось подтверди�
 def _answer(statements: list[Statement], out: dict, state: State, dropped: bool = False,
             fragments=None) -> dict:
     caveat = _clean_caveat(out.get("caveat"))
+    if fragments is not None:
+        conflict = conflict_caveat(fragments)
+        if conflict and conflict not in caveat:
+            caveat = f"{conflict} {caveat}".strip()
     if dropped:
         caveat = f"{caveat} {DROPPED_NOTE}".strip()
     see_also = [str(s).strip() for s in (out.get("see_also") or []) if str(s).strip()][:4]
