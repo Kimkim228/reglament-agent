@@ -139,8 +139,6 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
     if quoted:
         confirmed.update(planned)
     named = [d for d in planned if d in confirmed]
-    # Подразделение названо в ЭТОМ сообщении (словами или опечаткой с цитатой), а не просто повторено моделью из диалога
-    named_now = bool(in_text) or (quoted and bool(planned))
     if not named and (was_awaiting or in_text):
         named = in_text
     says_dont_know = bool(RE_DONT_KNOW.search(message)) or (len(in_text) < 2 and bool(RE_ALL_DIVISIONS.search(message)))
@@ -187,7 +185,7 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
 
     # Подразделение, названное в одном из прошлых вопросов диалога: применяем, но перепроверяем без фильтра,
     # если по нему ничего не нашлось
-    inherited = not was_awaiting and not named_now and len(state.divisions) == 1
+    inherited = not was_awaiting and not named and len(state.divisions) == 1
     if named:
         state.divisions, state.all_divisions = named, False
     elif dont_know and not state.divisions:
