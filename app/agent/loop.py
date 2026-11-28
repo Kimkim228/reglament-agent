@@ -663,10 +663,16 @@ def _escalate(conversation_id: str, state: State, question: str, reason: str, em
     ticket = tools.create_ticket(conversation_id, question, context, reason, division, email)
     state.awaiting_clarification = False
     trace.append({"step": "эскалация", "detail": f"обращение №{ticket['id']}: {reason}"})
-    copy = f" Вы в копии письма ({email})." if email else " Укажите свою почту — и следующие письма я буду отправлять с вами в копии."
+    mail_on = settings.mail_mode == "smtp"
+    if email and mail_on:
+        copy = f" Вы в копии письма ({email}). Ответ появится в этом чате и придёт вам на почту."
+    elif mail_on:
+        copy = (" Ответ появится в этом чате. Укажите свою почту вверху страницы — тогда ответ придёт и на неё, "
+                "а следующие письма я буду отправлять с вами в копии.")
+    else:
+        copy = " Ответ появится в этом чате — даже если вы закроете страницу и вернётесь позже."
     text = (f"В регламентах я не нашёл однозначного ответа на этот вопрос, поэтому не буду гадать. "
-            f"Я отправил вопрос в службу качества ({ticket['quality_email']}).{copy} "
-            f"Ответ придёт по почте и появится в этом чате. Обращение №{ticket['id']}.")
+            f"Я отправил вопрос в службу качества ({ticket['quality_email']}).{copy} Обращение №{ticket['id']}.")
     if str(ticket.get("delivery", "")).startswith("error"):
         log.error("Письмо по обращению №%s не отправлено: %s", ticket["id"], ticket["delivery"])
         trace.append({"step": "эскалация", "detail": "письмо не отправлено"})

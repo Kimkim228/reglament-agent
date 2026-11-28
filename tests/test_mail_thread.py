@@ -494,3 +494,28 @@ def test_poller_is_noop_without_imap(env):
     assert inbound.poll_once() == 0
     inbound.start_poller()
     assert inbound._poller is None
+
+
+def test_employee_gets_answer_by_email(env):
+    ticket_id = make_ticket()
+    sent = outbound.send_escalation(ticket_id)
+    ingest_reply(QUALITY, "Re: вопрос", "Да, срок можно перенести.", message_id="<e1@mail>", in_reply_to=sent["message_id"])
+    mail = db.row("SELECT * FROM emails WHERE direction = 'out' AND to_addr = ?", (USER,))
+    assert mail is not None and mail["ticket_id"] == ticket_id and mail["delivery"] == "demo"
+    assert mail["subject"].startswith(f"Re: [Вопрос по регламентам #{ticket_id}]")
+    assert mail["in_reply_to"] == sent["message_id"] and FINAL_VERDICT["answer"] in mail["body"]
+
+
+def test_no_duplicate_email_when_quality_replied_to_all(env):
+    ticket_id = make_ticket()
+    sent = outbound.send_escalation(ticket_id)
+    ingest_reply(QUALITY, "Re: вопрос", "Да.", message_id="<e2@mail>", in_reply_to=sent["message_id"],
+                 recipients=f"{BOT}, {USER}")
+    assert db.row("SELECT id FROM emails WHERE direction = 'out' AND to_addr = ?", (USER,)) is None
+
+
+def test_no_email_without_employee_address(env):
+    ticket_id = make_ticket(user_email="", conversation_id="c_noemail")
+    sent = outbound.send_escalation(ticket_id)
+    ingest_reply(QUALITY, "Re: вопрос", "Да.", message_id="<e3@mail>", in_reply_to=sent["message_id"])
+    assert db.row("SELECT COUNT(*) AS n FROM emails WHERE direction = 'out'")["n"] == 1  # только письмо в службу качества

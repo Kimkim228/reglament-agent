@@ -195,7 +195,8 @@
     var baseTitle = document.title;
 
     var state = {
-      conversationId: session.get(KEY_CONVERSATION),
+      // Диалог переживает закрытие вкладки: вернувшись, сотрудник увидит пришедший ответ службы качества
+      conversationId: local.get(KEY_CONVERSATION) || session.get(KEY_CONVERSATION),
       cursor: 0,            // наибольший id сообщения, полученный опросом
       rendered: {},         // id сообщений, которые уже показаны
       busy: false,
@@ -254,7 +255,8 @@
 
     function setConversation(id) {
       state.conversationId = id;
-      if (id) session.set(KEY_CONVERSATION, id); else session.remove(KEY_CONVERSATION);
+      session.remove(KEY_CONVERSATION);
+      if (id) local.set(KEY_CONVERSATION, id); else local.remove(KEY_CONVERSATION);
     }
 
     // --- пузыри

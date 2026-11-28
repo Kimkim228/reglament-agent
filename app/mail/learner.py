@@ -104,7 +104,7 @@ def _user_message(ticket: dict, answer: str, conflict: str) -> str:
     return "\n\n".join(parts)
 
 
-def learn_from_reply(ticket: dict, reply_text: str, author: str) -> dict:
+def learn_from_reply(ticket: dict, reply_text: str, author: str, recipients: str = "") -> dict:
     """Разбирает ответ службы качества и, если это ответ по существу, сохраняет его как разъяснение.
 
     Возвращает {"outcome": "learned" | "interim", "faq_id": int | None, "answer": str, "conflict_note": str}.
@@ -172,4 +172,9 @@ def learn_from_reply(ticket: dict, reply_text: str, author: str) -> dict:
         get_index().rebuild()
     except Exception:  # разъяснение уже в базе; в поиск оно попадёт при следующем перестроении индекса
         log.exception("Не удалось перестроить индекс после добавления разъяснения №%s", faq_id)
+    try:  # ответ дублируется сотруднику письмом: он мог закрыть чат, а служба качества — ответить не всем
+        from .outbound import send_answer_to_employee
+        send_answer_to_employee(ticket["id"], answer, conflict, recipients)
+    except Exception:  # письмо сотруднику не должно мешать сохранить разъяснение
+        log.exception("Не удалось отправить сотруднику ответ по обращению #%s", ticket["id"])
     return {"outcome": "learned", "faq_id": faq_id, "answer": answer, "conflict_note": conflict}

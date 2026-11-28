@@ -129,7 +129,7 @@ def _result(outcome: str, ticket_id: int | None, faq_id: int | None, email_id: i
 
 
 def ingest_reply(from_addr: str, subject: str, body: str, message_id: str = "", in_reply_to: str = "",
-                 references: str = "", delivery: str = "imap") -> dict:
+                 references: str = "", delivery: str = "imap", recipients: str = "") -> dict:
     """Обрабатывает одно входящее письмо.
 
     Возвращает {"outcome": "learned" | "interim" | "ignored" | "unmatched", "ticket_id", "faq_id", "email_id"}.
@@ -166,7 +166,7 @@ def ingest_reply(from_addr: str, subject: str, body: str, message_id: str = "", 
     if outcome:
         return _result(outcome, ticket_id, None, email_id)
 
-    learned = learner.learn_from_reply(ticket, strip_quoted(body), author=sender)
+    learned = learner.learn_from_reply(ticket, strip_quoted(body), author=sender, recipients=recipients)
     db.execute("UPDATE emails SET outcome = ? WHERE id = ?", (learned["outcome"], email_id))
     return _result(learned["outcome"], ticket_id, learned.get("faq_id"), email_id)
 
@@ -216,6 +216,7 @@ def _ingest_raw(raw: bytes) -> dict | None:
         in_reply_to=str(message.get("In-Reply-To", "")),
         references=str(message.get("References", "")),
         delivery="imap",
+        recipients=f"{message.get('To', '')} {message.get('Cc', '')}",
     )
 
 
