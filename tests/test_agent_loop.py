@@ -543,7 +543,7 @@ def test_comparison_names_division_without_answer(indexed, monkeypatch):
     })
     result = run("Сравни срок заявки в ДБРЦТ и в Технической дирекции")
     assert result["kind"] == "answer"
-    assert "Техническая дирекция" in result["caveat"] and "в найденных пунктах" in result["caveat"]
+    assert "Техническая дирекция" in result["caveat"] and "подходящий пункт не найден" in result["caveat"]
 
 
 def test_division_echoed_by_planner_is_still_rechecked(indexed, monkeypatch):
@@ -568,3 +568,17 @@ def test_division_echoed_by_planner_is_still_rechecked(indexed, monkeypatch):
     second = run("кто валидирует спецификацию?", conversation_id=first["conversation_id"])
     assert fake.steps()[:3] == ["планирование", "ответ", "ответ"]
     assert second["kind"] in ("answer", "clarify")
+
+
+def test_yes_obligation_without_duty_in_quote_is_regenerated(indexed, monkeypatch):
+    """«Обязательно ли …?» — «Да, должен» нельзя, если пункт лишь перечисляет требования."""
+    fake = FakeLLM(monkeypatch, {
+        "планирование": [plan("Обязательно ли TPS валидирует спецификацию в Технической дирекции", ["Техническая дирекция"])],
+        "ответ": [answer_citing("Да, TPS должен валидировать спецификацию.", "TPS самостоятельно валидирует спецификацию по направлениям"),
+                  answer_citing("TPS валидирует спецификацию по направлениям.", "TPS самостоятельно валидирует спецификацию по направлениям")],
+        "проверка": [OK],
+    })
+    result = run("Обязательно ли TPS валидирует спецификацию в Технической дирекции?")
+    assert result["kind"] == "answer" and not result["text"].startswith("Да")
+    assert loop.NOT_MANDATORY_NOTE in result["caveat"]
+    assert fake.steps().count("ответ") == 2

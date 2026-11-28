@@ -16,8 +16,8 @@ from ..config import settings
 from ..glossary import load_glossary
 from ..llm import LLMError
 from ..textnorm import lemmas
-from ..verify import (RE_MUST_IN_QUOTE, Source, Statement, check_statements, cited_divisions, foreign_numbers,
-                      foreign_terms)
+from ..verify import (RE_MUST_IN_QUOTE, RE_SAYS_MUST, RE_STRICT_MUST, Source, Statement, check_statements,
+                      cited_divisions, foreign_numbers, foreign_terms)
 from . import memory, prompts, tools
 from .memory import State
 
@@ -226,6 +226,7 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
     # ---- Шаг 3. Ответ с проверками; модель может запросить ещё поиск или чтение соседних пунктов
     feedback = ""
     read_more = regenerated = leak_regenerated = meaning_regenerated = dropped = False
+    obligation_regenerated = division_regenerated = False
     searches = 0
     nudged = False
 
@@ -363,9 +364,38 @@ def _process(request_id: str, conversation_id: str, state: State, message: str, 
                                          "Ответ не прошёл проверку на соответствие регламентам.", email, trace)
 
             if RE_ASKS_OBLIGATION.search(message) or RE_ASKS_OBLIGATION.search(question):
+                # «Да, обязан» — только если в самой цитате сказано об обязанности; перечень требований — не обязанность
+                claims = [n for n, s in enumerate(statements, start=1)
+                          if RE_SAYS_MUST.search(s.text) and not RE_STRICT_MUST.search(" ".join(x.quote for x in s.sources))]
+                if claims and not obligation_regenerated:
+                    obligation_regenerated = True
+                    feedback = prompts.FEEDBACK_BLOCK.format(problems="\n".join(
+                        f"- Утверждение {n}: в цитате нет слов об обязанности — не отвечай «да», «обязательно», «должен». "
+                        "Перескажи, что именно сказано в пункте (например, что это пункт перечня), без вывода об обязательности."
+                        for n in claims))
+                    trace.append({"step": "проверка обязательности", "detail": f"«да, обязан» без обязанности в цитате: {len(claims)} — перегенерация"})
+                    continue
+                if claims:
+                    dropped = True
+                    statements = [s for n, s in enumerate(statements, start=1) if n not in claims]
+                    if not statements:
+                        return _escalate(conversation_id, state, question,
+                                         "Ответ не удалось подтвердить: в регламенте не сказано об обязательности.", email, trace)
                 quotes = " ".join(src.quote for s in statements for src in s.sources)
-                if not RE_MUST_IN_QUOTE.search(quotes):
+                if not RE_STRICT_MUST.search(quotes):
                     out["caveat"] = f"{NOT_MANDATORY_NOTE} {_clean_caveat(out.get('caveat'))}".strip()
+            # Сравнение или «не знаю»: если пункты пропущенного подразделения есть среди найденных — просим ответить и по нему
+            expected = state.divisions if len(state.divisions) > 1 else (rules.names if state.all_divisions else [])
+            covered = {s.division for s in statements if s.division}
+            available = {i.division for i in fragments.by_alias.values() if getattr(i, "kind", "") == "clause"}
+            lacking = [d for d in expected if d not in covered and d in available]
+            if covered and lacking and not division_regenerated:
+                division_regenerated = True
+                feedback = prompts.FEEDBACK_BLOCK.format(problems=
+                    f"- Ответ нужен по каждому подразделению отдельно. Во фрагментах есть пункты подразделения "
+                    f"{', '.join(lacking)} — добавь отдельное утверждение по нему со своей цитатой (если пункт отвечает на вопрос).")
+                trace.append({"step": "проверка подразделений", "detail": f"нет ответа по: {', '.join(lacking)} — перегенерация"})
+                continue
             return _answer(statements, out, state, dropped, fragments)
 
         if action == "escalate":
@@ -644,10 +674,10 @@ def _answer(statements: list[Statement], out: dict, state: State, dropped: bool 
     missing = [d for d in expected if d not in covered]
     if missing and covered:
         names = ", ".join(missing)
-        caveat = (f"{caveat} По подразделению «{names}» в найденных пунктах регламентов ответа нет — "
-                  f"при необходимости нажмите «Спросить службу качества».").strip() if len(missing) == 1 else \
-                 (f"{caveat} По подразделениям {names} в найденных пунктах регламентов ответа нет — "
-                  f"при необходимости нажмите «Спросить службу качества».").strip()
+        caveat = (f"{caveat} По подразделению «{names}» подходящий пункт не найден — задайте вопрос отдельно "
+                  f"для этого подразделения или нажмите «Спросить службу качества».").strip() if len(missing) == 1 else \
+                 (f"{caveat} По подразделениям {names} подходящие пункты не найдены — задайте вопрос отдельно "
+                  f"для них или нажмите «Спросить службу качества».").strip()
     if dropped:
         caveat = f"{caveat} {DROPPED_NOTE}".strip()
     see_also = [str(s).strip() for s in (out.get("see_also") or []) if str(s).strip()][:4]
