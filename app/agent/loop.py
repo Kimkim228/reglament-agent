@@ -62,6 +62,15 @@ def run(conversation_id: str | None, message: str, user_email: str = "") -> Iter
     trace: list[dict] = []
 
     divisions_before = list(state.divisions)
+    repeat_of = _normalized(message) == state.escalated_message and state.escalated_ticket
+    open_ticket = db.row("SELECT id FROM tickets WHERE id = ? AND status = 'open'", (state.escalated_ticket,)) \
+        if repeat_of else None
+    if open_ticket:  # тот же вопрос, обращение ещё открыто — второе не создаём и модель не вызываем
+        result = _result("escalated", f"Этот вопрос уже передан в службу качества ({settings.quality_email}), "
+                                      f"обращение №{open_ticket['id']}. Как только придёт ответ, он появится в этом чате.",
+                         ticket={"id": open_ticket["id"], "quality_email": settings.quality_email, "duplicate": True})
+        yield _finish(result, request_id, conversation_id, state, message, trace, started)
+        return
     try:
         result = yield from _process(request_id, conversation_id, state, message, history, email, trace)
         # Поиск по всем подразделениям (когда в прежнем ответа нет) не должен стирать подразделение диалога:
@@ -396,14 +405,15 @@ def _with_conflicting_clauses(found: list) -> list:
     return found + extra
 
 
-def conflict_caveat(fragments) -> str:
-    """Пометка о расхождении разъяснения службы качества с регламентом, если такое разъяснение было среди найденного."""
+def conflict_caveat(fragments, statements=None) -> str:
+    """Пометка о расхождении разъяснения службы качества с регламентом — только если ответ опирается на спорный пункт."""
+    cited = {src.key for s in (statements or []) for src in s.sources}
     notes = []
     for item in fragments.by_alias.values():
         meta = getattr(item, "meta", None) or {}
-        if getattr(item, "kind", "") == "faq" and meta.get("conflict_note"):
+        if getattr(item, "kind", "") == "faq" and meta.get("conflict_note") and meta.get("related_chunk_id") in cited:
             where = f" с пунктом {meta['related_label']}" if meta.get("related_label") else " с регламентом"
-            note = meta["conflict_note"].strip().rstrip(".")
+            note = re.sub(r"\s*(?:во?\s+)?(?:фрагмент\w*\s+)?\[?\b[FfФ]\d+\b\]?", "", meta["conflict_note"]).strip().rstrip(".")
             note = note[:1].lower() + note[1:]
             notes.append(f"Разъяснение службы качества №{item.clause_no} расходится{where}: {note}. "
                          "Приоритет у утверждённого регламента, поэтому ответ дан по регламенту.")
@@ -510,7 +520,7 @@ def _clean_caveat(value) -> str:
     if not text:
         return ""
     kept, removed = [], False
-    protected = RE_NOT_SENTENCE_END.sub(lambda m: m.group(0).rstrip() + "§", text)
+    protected = RE_NOT_SENTENCE_END.sub(lambda m: re.sub(r"\s+", "§", m.group(0).rstrip()) + "§", text)
     for sentence in (part.replace("§", " ") for part in re.split(r"(?<=[.!?…])\s+", protected)):
         risky = RE_CAVEAT_ABSENCE.search(sentence) or RE_CAVEAT_REFERRAL.search(sentence)
         if risky and not RE_CAVEAT_KEEP.search(sentence):
@@ -623,7 +633,7 @@ def _answer(statements: list[Statement], out: dict, state: State, dropped: bool 
             fragments=None) -> dict:
     caveat = _clean_caveat(out.get("caveat"))
     if fragments is not None:
-        conflict = conflict_caveat(fragments)
+        conflict = conflict_caveat(fragments, statements)
         if conflict and conflict not in caveat:
             caveat = f"{conflict} {caveat}".strip()
     if dropped:
@@ -662,17 +672,27 @@ def _escalate(conversation_id: str, state: State, question: str, reason: str, em
     division = state.divisions[0] if len(state.divisions) == 1 else ""
     ticket = tools.create_ticket(conversation_id, question, context, reason, division, email)
     state.awaiting_clarification = False
+    last_user = db.row("SELECT content FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1",
+                       (conversation_id,))
+    state.escalated_message = _normalized((last_user or {}).get("content", ""))
+    state.escalated_ticket = int(ticket["id"])
     trace.append({"step": "эскалация", "detail": f"обращение №{ticket['id']}: {reason}"})
-    mail_on = settings.mail_mode == "smtp"
-    if email and mail_on:
-        copy = f" Вы в копии письма ({email}). Ответ появится в этом чате и придёт вам на почту."
-    elif mail_on:
-        copy = (" Ответ появится в этом чате. Укажите свою почту вверху страницы — тогда ответ придёт и на неё, "
-                "а следующие письма я буду отправлять с вами в копии.")
-    else:
-        copy = " Ответ появится в этом чате — даже если вы закроете страницу и вернётесь позже."
-    text = (f"В регламентах я не нашёл однозначного ответа на этот вопрос, поэтому не буду гадать. "
-            f"Я отправил вопрос в службу качества ({ticket['quality_email']}).{copy} Обращение №{ticket['id']}.")
+    sent = str(ticket.get("delivery", "")) == "smtp"
+    by_request = reason == "по запросу сотрудника"
+    opening = ("Передаю ваш вопрос в службу качества, как вы просили." if by_request else
+               "В регламентах я не нашёл однозначного ответа на этот вопрос, поэтому не буду гадать.")
+    if sent:
+        where = f" Я отправил его в службу качества ({ticket['quality_email']})."
+        if email:
+            where += f" Вы в копии письма ({email}). Ответ появится в этом чате и придёт вам на почту."
+        else:
+            where += (" Ответ появится в этом чате. Укажите свою почту вверху страницы — тогда ответ придёт и на неё, "
+                      "а следующие письма я буду отправлять с вами в копии.")
+    else:  # демо-стенд: письмо не уходит, честно говорим, где оно
+        where = (" Обращение сохранено. На демо-стенде исходящая почта отключена, поэтому письмо службе качества "
+                 "не отправлено, а показано на странице «Демо-почта». Ответ появится в этом чате — "
+                 "даже если вы закроете страницу и вернётесь позже.")
+    text = f"{opening}{where} Обращение №{ticket['id']}."
     if str(ticket.get("delivery", "")).startswith("error"):
         log.error("Письмо по обращению №%s не отправлено: %s", ticket["id"], ticket["delivery"])
         trace.append({"step": "эскалация", "detail": "письмо не отправлено"})
@@ -722,6 +742,10 @@ def _finish(result: dict, request_id: str, conversation_id: str, state: State, q
              db.dumps(cited), usage["llm_calls"], duration_ms, db.now()),
         )
     return result
+
+
+def _normalized(text: str) -> str:
+    return re.sub(r"[^\wа-яё]+", " ", (text or "").lower().replace("ё", "е")).strip()
 
 
 def _unique(values: list[str]) -> list[str]:

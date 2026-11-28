@@ -417,21 +417,22 @@
       var ticket = result.ticket && typeof result.ticket === 'object' ? result.ticket : {};
       var nodes = textBlocks(result.text);
       var list = el('dl', { class: 'ticket' });
-      if (ticket.quality_email) append(list, [el('dt', { text: 'Кому' }), el('dd', { text: str(ticket.quality_email) })]);
-      if (ticket.cc) append(list, [el('dt', { text: 'Вы в копии' }), el('dd', { text: str(ticket.cc) })]);
+      var delivery = str(ticket.delivery);
+      var demo = delivery === 'demo';
+      if (ticket.quality_email) append(list, [el('dt', { text: demo ? 'Служба качества' : 'Кому' }), el('dd', { text: str(ticket.quality_email) })]);
+      if (ticket.cc) append(list, [el('dt', { text: demo ? 'Ваша почта' : 'Вы в копии' }), el('dd', { text: str(ticket.cc) + (demo ? ' (демо: письмо не отправлялось)' : '') })]);
       if (ticket.id != null && ticket.id !== '') append(list, [el('dt', { text: 'Обращение' }), el('dd', { text: '№' + str(ticket.id) })]);
       if (list.childNodes.length) nodes.push(list);
 
-      var delivery = str(ticket.delivery);
       if (delivery.indexOf('error') === 0) {
         nodes.push(el('div', { class: 'note note--danger', text: 'Письмо не удалось отправить, обращение сохранено. ' + delivery.replace(/^error:?\s*/, '') }));
       }
-      var hint = el('p', { class: 'bubble__hint', text: 'Ответ службы качества появится в этом чате — страницу можно не закрывать.' });
-      if (!ticket.cc) hint.appendChild(document.createTextNode(' Чтобы получить копию письма, укажите свою почту вверху страницы до отправки вопроса.'));
-      nodes.push(hint);
-      if (delivery === 'demo') {
+      if (!ticket.cc && delivery === 'smtp') {
+        nodes.push(el('p', { class: 'bubble__hint', text: 'Чтобы получать копии писем, укажите свою почту вверху страницы.' }));
+      }
+      if (demo) {
         nodes.push(el('p', { class: 'bubble__hint' }, [
-          'Стенд работает в демо-режиме почты: письмо можно посмотреть и ответить на него в разделе ',
+          'Письмо службе качества можно посмотреть и ответить на него в разделе ',
           el('a', { href: 'demo-mail.html', target: '_blank', rel: 'noopener', text: 'Демо-почта' }), '.'
         ]));
       }
@@ -551,13 +552,7 @@
       if (str(payload.related_label).trim()) {
         bubble.appendChild(el('p', { class: 'quality__related', text: 'Привязано к: ' + str(payload.related_label).trim() }));
       }
-      if (str(payload.conflict_note).trim()) {
-        bubble.appendChild(el('div', { class: 'note note--warn' }, [
-          el('strong', { class: 'note__title', text: 'Обратите внимание' }),
-          el('div', { class: 'note__body', text: str(payload.conflict_note).trim() })
-        ]));
-      }
-      bubble.appendChild(el('p', { class: 'quality__learned', text: '✓ Разъяснение сохранено в базе знаний — на такой вопрос теперь отвечу сразу.' }));
+      // Текст сообщения уже содержит и пометку о расхождении, и строку о базе знаний — не повторяем их
       return el('div', { class: 'row row--bot' }, bubble);
     }
 

@@ -238,7 +238,11 @@ def demo_mail_reply(reply: DemoReply) -> dict:
         in_reply_to=ticket["message_id"],
         delivery="demo",
     )
-    return {"outcome": outcome.get("outcome"), "faq_id": outcome.get("faq_id"), "ticket_id": ticket["id"]}
+    conflict = ""
+    if outcome.get("faq_id"):
+        conflict = (db.row("SELECT conflict_note FROM faq WHERE id = ?", (outcome["faq_id"],)) or {}).get("conflict_note", "")
+    return {"outcome": outcome.get("outcome"), "faq_id": outcome.get("faq_id"), "ticket_id": ticket["id"],
+            "conflict_note": conflict}
 
 
 # --------------------------------------------------------------------------- загрузка документов

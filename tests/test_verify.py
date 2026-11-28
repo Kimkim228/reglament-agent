@@ -169,3 +169,10 @@ def test_role_expanded_from_glossary_is_allowed():
           "sources": [{"id": "F6", "quote": "ПА обязан принять заявку в работу в течение 1 рабочего дня"}]}],
         {"F6": FakeItem("IBP:5.1", text, "Дирекция ИБ")}, DIVISIONS)
     assert check.statements and not check.problems
+
+
+def test_not_written_claim_is_rejected_and_common_words_are_not_roles():
+    check = _one("Срок назначения в регламенте не прописан.", "не менее чем за 3 рабочих дня до подачи предложения Заказчику")
+    assert not check.statements and "caveat" in check.problems[0]
+    from app.verify import _foreign_roles
+    assert _foreign_roles("Ресурсы проекта согласует руководитель", "Руководитель проекта согласует состав команды") == ""

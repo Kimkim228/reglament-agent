@@ -468,8 +468,10 @@ def test_repeated_question_does_not_open_second_ticket(indexed):
     first = tools.create_ticket("c1", "Сколько длится ретроспектива проекта в Технической дирекции?", "", "нет", "", "")
     again = tools.create_ticket("c1", "Сколько длится ретроспектива проекта Технической дирекции", "", "нет", "", "")
     other = tools.create_ticket("c1", "Кто согласует смету в Дирекции ИБ?", "", "нет", "", "")
+    ib = tools.create_ticket("c1", "Сколько дней на согласование ТКП в Дирекции ИБ?", "", "нет", "Дирекция ИБ", "")
+    dbr = tools.create_ticket("c1", "Сколько дней на согласование ТКП в ДБРЦТ?", "", "нет", "ДБРЦТ", "")
     assert again["id"] == first["id"] and again.get("duplicate")
-    assert other["id"] != first["id"]
+    assert other["id"] != first["id"] and dbr["id"] != ib["id"]
 
 
 def test_numeric_reply_selects_clarification_option(indexed, monkeypatch):
@@ -507,3 +509,26 @@ def test_division_survives_escalation_after_widened_search(indexed, monkeypatch)
     assert second["kind"] == "escalated"
     _, state = memory.load(first["conversation_id"])
     assert state.divisions == ["ДБРЦТ"]
+
+
+def test_caveat_keeps_abbreviation_with_space():
+    cleaned = loop._clean_caveat("Ответ касается п. 3 и т. д. для ДБРЦТ.")
+    assert "и т. д." in cleaned and "и т." + " " + "Если" not in cleaned
+
+
+def test_verbatim_repeat_does_not_call_model_or_open_ticket(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {"планирование": [plan("Сколько длится ретроспектива проекта")],
+                          "ответ": [{"action": "escalate", "reason": "нет во фрагментах"}]})
+    first = run("Сколько длится ретроспектива проекта?")
+    assert first["kind"] == "escalated"
+    fake = FakeLLM(monkeypatch, {})
+    second = run("сколько длится ретроспектива проекта", conversation_id=first["conversation_id"])
+    assert second["kind"] == "escalated" and "уже передан" in second["text"] and fake.calls == []
+    assert len(db.rows("SELECT id FROM tickets WHERE conversation_id = ?", (first["conversation_id"],))) == 1
+
+
+def test_demo_escalation_text_does_not_claim_sending(indexed, monkeypatch):
+    FakeLLM(monkeypatch, {"планирование": [plan("Сколько длится ретроспектива проекта")],
+                          "ответ": [{"action": "escalate", "reason": "нет во фрагментах"}]})
+    result = run("Сколько длится ретроспектива проекта?")
+    assert "Я отправил" not in result["text"] and "Демо-почта" in result["text"]

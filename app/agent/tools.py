@@ -111,23 +111,29 @@ def rules() -> DivisionRules:
     return load_division_rules()
 
 
-def _open_duplicate(conversation_id: str, question: str) -> dict | None:
-    """Открытое обращение того же диалога с тем же вопросом: модель каждый раз переформулирует вопрос,
-    поэтому сравниваются значимые слова, а не строки."""
-    words = {w for w in lemmas(question) if len(w) > 2}
+DUPLICATE_STOP = {"какой", "кто", "что", "сколько", "можно", "нужно", "надо", "если", "когда", "как", "где", "почему",
+                  "ли", "это", "этот", "весь", "мой", "наш", "быть", "который", "проект", "регламент", "срок"}
+
+
+def _open_duplicate(conversation_id: str, question: str, division: str = "") -> dict | None:
+    """Открытое обращение того же диалога с тем же вопросом и подразделением. Модель каждый раз переформулирует
+    вопрос, поэтому сравниваются значимые слова; служебные слова и другое подразделение — уже другой вопрос."""
+    words = {w for w in lemmas(question) if len(w) > 2 and w not in DUPLICATE_STOP}
     for ticket in db.rows("SELECT * FROM tickets WHERE conversation_id = ? AND status = 'open' ORDER BY id DESC",
                           (conversation_id,)):
         if ticket["question"] == question:
             return ticket
-        other = {w for w in lemmas(ticket["question"]) if len(w) > 2}
-        if words and other and len(words & other) / len(words | other) >= 0.6:
+        if (ticket["division"] or "") != (division or ""):
+            continue
+        other = {w for w in lemmas(ticket["question"]) if len(w) > 2 and w not in DUPLICATE_STOP}
+        if words and other and len(words & other) / len(words | other) >= 0.75:
             return ticket
     return None
 
 
 def create_ticket(conversation_id: str, question: str, context: str, reason: str, division: str, user_email: str) -> dict:
     """Инструмент «эскалация»: создаёт обращение и отправляет письмо в службу качества."""
-    existing = _open_duplicate(conversation_id, question)
+    existing = _open_duplicate(conversation_id, question, division)
     if existing:
         return {"id": existing["id"], "quality_email": settings.quality_email, "cc": existing["user_email"],
                 "delivery": "повторно не отправлялось", "duplicate": True}
